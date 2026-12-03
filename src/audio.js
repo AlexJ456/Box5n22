@@ -28,6 +28,9 @@ let mode = 'off';
 let pad = null;
 let retiring = [];
 let impulse = null;
+let noise = null;
+let duckTimer = 0;
+let warmTimer = 0;
 
 /* -------------------------------------------------------------------------
    Ambient tuning
@@ -140,6 +143,24 @@ export function unlock() {
   if (c && c.state === 'suspended') c.resume().catch(() => {});
 }
 
+/**
+ * Pre-build the procedural reverb impulse and white-noise buffer off the tap /
+ * phase-1 critical path (e.g. during the lead-in) so turn 1 does not stall.
+ */
+export function warmAmbient() {
+  if (mode !== 'ambient') return;
+  const c = context();
+  if (!c) return;
+  if (impulse && impulse.sampleRate === c.sampleRate && noise && noise.sampleRate === c.sampleRate) return;
+  if (warmTimer) return;
+  warmTimer = setTimeout(() => {
+    warmTimer = 0;
+    if (mode !== 'ambient' || !ctx) return;
+    impulseResponse(ctx);
+    noiseBuffer(ctx);
+  }, 0);
+}
+
 export function setMode(next) {
   mode = next;
   if (mode !== 'ambient') stopPad();
@@ -168,6 +189,9 @@ function phaseChime() {
   gain.gain.linearRampToValueAtTime(0.5, t + 0.01);
   gain.gain.linearRampToValueAtTime(0, t + 0.3);
   osc.connect(gain);
+  osc.onended = () => {
+    try { gain.disconnect(); } catch (e) { /* ignore */ }
+  };
   osc.start(t);
   osc.stop(t + 0.3);
 }
@@ -189,6 +213,11 @@ function completionBell() {
     osc.type = i === 0 ? 'sine' : 'triangle';
     osc.frequency.setValueAtTime(frequency, t);
     osc.connect(gain);
+    if (i === 1) {
+      osc.onended = () => {
+        try { gain.disconnect(); } catch (e) { /* ignore */ }
+      };
+    }
     osc.start(t);
     osc.stop(t + 1.2);
   });
@@ -205,15 +234,15 @@ function completionBell() {
  * Built once on first use and reused for the life of the page.
  */
 function impulseResponse(c) {
-  if (impulse) return impulse;
+  if (impulse && impulse.sampleRate === c.sampleRate) return impulse;
   const length = Math.floor(c.sampleRate * AMBIENT.reverbSeconds);
   const buffer = c.createBuffer(2, length, c.sampleRate);
-  for (let channel = 0; channel < 2; channel += 1) {
-    const data = buffer.getChannelData(channel);
-    for (let i = 0; i < length; i += 1) {
-      const decay = Math.pow(1 - i / length, AMBIENT.reverbDecay);
-      data[i] = (Math.random() * 2 - 1) * decay;
-    }
+  const left = buffer.getChannelData(0);
+  const right = buffer.getChannelData(1);
+  for (let i = 0; i < length; i += 1) {
+    const decay = Math.pow(1 - i / length, AMBIENT.reverbDecay);
+    left[i] = (Math.random() * 2 - 1) * decay;
+    right[i] = (Math.random() * 2 - 1) * decay;
   }
   impulse = buffer;
   return impulse;
@@ -221,11 +250,13 @@ function impulseResponse(c) {
 
 /** White noise to loop for the air layer. Two seconds is past hearing the seam. */
 function noiseBuffer(c) {
+  if (noise && noise.sampleRate === c.sampleRate) return noise;
   const length = Math.floor(c.sampleRate * 2);
   const buffer = c.createBuffer(1, length, c.sampleRate);
   const data = buffer.getChannelData(0);
   for (let i = 0; i < length; i += 1) data[i] = Math.random() * 2 - 1;
-  return buffer;
+  noise = buffer;
+  return noise;
 }
 
 /**
@@ -264,6 +295,11 @@ function startPad() {
   const out = output();
   if (!c || !out || pad) return;
 
+  if (duckTimer) {
+    clearTimeout(duckTimer);
+    duckTimer = 0;
+  }
+
   // Pausing and resuming inside the fade-out window would otherwise build a
   // second pad on top of the first one and double the volume.
   clearRetiring();
@@ -289,10 +325,12 @@ function startPad() {
   level.connect(env);
   env.connect(out);
 
+  let send = null;
+  let convolver = null;
   if (typeof c.createConvolver === 'function') {
-    const send = c.createGain();
+    send = c.createGain();
     send.gain.setValueAtTime(AMBIENT.reverbSend, t);
-    const convolver = c.createConvolver();
+    convolver = c.createConvolver();
     convolver.buffer = impulseResponse(c);
     env.connect(send);
     send.connect(convolver);
@@ -350,39 +388,76 @@ function startPad() {
   airGain.connect(env);
   air.start();
 
-  pad = { level, filter, env, voices, air, airGain, airFilter, lfo, lfoDepth };
+  pad = { level, filter, env, send, convolver, voices, air, airGain, airFilter, lfo, lfoDepth, retireTimer: 0 };
+}
+
+function disconnectGraph(graph) {
+  const nodes = [graph.env, graph.send, graph.convolver, graph.lfoDepth, graph.level, graph.filter, graph.airGain];
+  for (const node of nodes) {
+    if (!node || typeof node.disconnect !== 'function') continue;
+    try { node.disconnect(); } catch (e) { /* already disconnected */ }
+  }
 }
 
 function stopPad() {
+  if (duckTimer) {
+    clearTimeout(duckTimer);
+    duckTimer = 0;
+  }
   if (!pad || !ctx) return;
   const graph = pad;
   const t = ctx.currentTime;
-  const dead = t + AMBIENT.fadeOut + 0.3;
   pad = null;
+
+  // When the AudioContext is already suspended, ctx.currentTime is frozen and
+  // a scheduled fade cannot advance — stop and disconnect immediately so the
+  // old pad cannot resume on top of a new one later.
+  if (ctx.state === 'suspended') {
+    silence(graph, t, 0.001, t);
+    disconnectGraph(graph);
+    return;
+  }
+
+  const dead = t + AMBIENT.fadeOut + 0.3;
 
   // The oscillators keep running while the tail fades, so hold on to the graph
   // until they are actually gone.
   retiring.push(graph);
-  setTimeout(() => {
+  graph.retireTimer = setTimeout(() => {
+    graph.retireTimer = 0;
     retiring = retiring.filter((g) => g !== graph);
+    disconnectGraph(graph);
   }, (AMBIENT.fadeOut + 0.4) * 1000);
 
   silence(graph, t, AMBIENT.fadeOut / 3, dead);
 }
 
 /** Cut short anything still fading out. */
-function clearRetiring() {
+function clearRetiring(immediate = false) {
   if (!ctx || retiring.length === 0) return;
   const t = ctx.currentTime;
-  for (const graph of retiring) silence(graph, t, 0.03, t + 0.2);
+  for (const graph of retiring) {
+    if (graph.retireTimer) {
+      clearTimeout(graph.retireTimer);
+      graph.retireTimer = 0;
+    }
+    if (immediate) {
+      silence(graph, t, 0.001, t);
+      disconnectGraph(graph);
+    } else {
+      silence(graph, t, 0.03, t + 0.2);
+      setTimeout(() => disconnectGraph(graph), 250);
+    }
+  }
   retiring = [];
 }
 
 function silence(graph, at, timeConstant, dead) {
   try {
-    graph.env.gain.cancelScheduledValues(at);
-    graph.env.gain.setTargetAtTime(0.0001, at, timeConstant);
-    graph.lfoDepth.gain.setTargetAtTime(0, at, 0.2);
+    clearParam(graph.env.gain, at);
+    graph.env.gain.setTargetAtTime(0.0001, at + 0.001, timeConstant);
+    clearParam(graph.lfoDepth.gain, at);
+    graph.lfoDepth.gain.setTargetAtTime(0, at + 0.001, 0.2);
     graph.voices.forEach(({ osc }) => osc.stop(dead));
     graph.air.stop(dead);
     graph.lfo.stop(dead);
@@ -425,6 +500,9 @@ function ambientBell(kind) {
   osc.type = 'sine';
   osc.frequency.setValueAtTime(freq, t);
   osc.connect(gain);
+  osc.onended = () => {
+    try { gain.disconnect(); } catch (e) { /* ignore */ }
+  };
   osc.start(t);
   osc.stop(t + 0.55);
 }
@@ -440,27 +518,41 @@ function swellBump(t) {
 }
 
 /**
+ * Cancel any active or future automation on `param` without throwing if a
+ * `setValueCurveAtTime` from the previous phase is still active at `at`.
+ * `cancelScheduledValues(at)` leaves an already-started curve alive, which
+ * causes subsequent scheduling at `at` to throw `NotSupportedError`.
+ */
+function clearParam(param, at) {
+  if (typeof param.cancelAndHoldAtTime === 'function') {
+    param.cancelAndHoldAtTime(at);
+  } else {
+    const current = param.value;
+    param.cancelScheduledValues(0);
+    param.setValueAtTime(current, at);
+  }
+}
+
+/**
  * Hand a parameter a whole curve. Anchored at its current value first so a
  * seek or a resume glides into the curve over a few tens of milliseconds
  * instead of jumping — at an ordinary boundary the two already meet.
  */
 function scheduleCurve(param, values, at, seconds) {
-  const current = param.value;
-  param.cancelScheduledValues(at);
-  param.setValueAtTime(current, at);
-  const lead = Math.min(0.05, seconds / 2);
+  clearParam(param, at);
+  const lead = Math.max(0.015, Math.min(0.05, seconds / 2));
   param.linearRampToValueAtTime(values[0], at + lead);
-  if (values.length > 1 && seconds - lead > 0.01) {
-    param.setValueCurveAtTime(values, at + lead, seconds - lead);
+  const curveStart = at + lead + 0.001;
+  const curveDur = seconds - lead - 0.011;
+  if (values.length > 1 && curveDur > 0.01) {
+    param.setValueCurveAtTime(values, curveStart, curveDur);
   }
 }
 
 /** Ease a parameter to one value and leave it there (holds and waits). */
 function settle(param, value, at, timeConstant) {
-  const current = param.value;
-  param.cancelScheduledValues(at);
-  param.setValueAtTime(current, at);
-  param.setTargetAtTime(value, at, timeConstant);
+  clearParam(param, at);
+  param.setTargetAtTime(value, at + 0.001, timeConstant);
 }
 
 /**
@@ -513,8 +605,7 @@ export function phase(kind, durationSec, elapsedSec, cue) {
       // The wush on a hold or wait: lift, then settle onto the phase's cutoff.
       const f = pad.filter.frequency;
       const current = f.value;
-      f.cancelScheduledValues(at);
-      f.setValueAtTime(current, at);
+      clearParam(f, at);
       f.linearRampToValueAtTime(current + A.swellLift, at + A.swellRise);
       f.setTargetAtTime(cutoff(a), at + A.swellRise, A.swellSettle);
     } else {
@@ -545,9 +636,15 @@ export function completeCue() {
   // Duck the pad and let it decay underneath the bell rather than cutting both
   // off at the same instant.
   if (mode === 'ambient' && pad && ctx) {
-    pad.env.gain.cancelScheduledValues(ctx.currentTime);
-    pad.env.gain.setTargetAtTime(AMBIENT.duckUnderBell, ctx.currentTime, 0.15);
-    setTimeout(stopPad, 400);
+    if (duckTimer) clearTimeout(duckTimer);
+    const target = pad;
+    const t = ctx.currentTime;
+    clearParam(pad.env.gain, t);
+    pad.env.gain.setTargetAtTime(AMBIENT.duckUnderBell, t + 0.001, 0.15);
+    duckTimer = setTimeout(() => {
+      duckTimer = 0;
+      if (pad === target) stopPad();
+    }, 400);
   }
   completionBell();
 }
@@ -558,6 +655,7 @@ export function stop() {
 
 /** Free the hardware when the app is backgrounded; resume on return. */
 export function suspend() {
+  clearRetiring(true);
   if (ctx && ctx.state === 'running') ctx.suspend().catch(() => {});
 }
 

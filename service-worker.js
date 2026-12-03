@@ -8,12 +8,13 @@
  * install this one, and drop every old cache on activate.
  *
  * Strategy:
- *   navigations   network-first, falling back to the cached shell
- *   shell assets  cache-first, revalidated in the background
- *   everything else  left alone
+ *   navigations     network-first, falling back to the cached shell
+ *   precached shell pure cache-first (updates roll over atomically via VERSION)
+ *   other assets    cache-first, revalidated in the background via waitUntil
+ *   cross-origin    left alone
  */
 
-const VERSION = 'v1.16.2';
+const VERSION = 'v1.16.3';
 const CACHE = `breathe-${VERSION}`;
 
 const SHELL = [
@@ -41,6 +42,8 @@ const SHELL = [
   './icons/icon-192x192.PNG',
   './icons/icon-512x512.PNG'
 ];
+
+const SHELL_URLS = new Set(SHELL.map((path) => new URL(path, self.location.href).href));
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -76,22 +79,24 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   if (request.mode === 'navigate') {
-    event.respondWith(navigateStrategy(request));
+    event.respondWith(navigateStrategy(event, request));
     return;
   }
 
-  event.respondWith(assetStrategy(request));
+  event.respondWith(assetStrategy(event, request));
 });
 
 /**
  * Network first so a new build is picked up as soon as there is a connection,
  * with the cached shell as the offline answer.
  */
-async function navigateStrategy(request) {
+async function navigateStrategy(event, request) {
   const cache = await caches.open(CACHE);
   try {
     const response = await fetch(request);
-    if (response && response.ok) cache.put('./index.html', response.clone());
+    if (response && response.ok) {
+      event.waitUntil(cache.put('./index.html', response.clone()));
+    }
     return response;
   } catch (e) {
     const cached = (await cache.match('./index.html')) || (await cache.match('./'));
@@ -99,24 +104,40 @@ async function navigateStrategy(request) {
   }
 }
 
-/** Cache first — instant — while quietly refreshing the copy for next time. */
-async function assetStrategy(request) {
+/**
+ * Precached shell assets are served purely from the versioned cache — zero
+ * startup network/disk churn and no risk of mixing files from two versions if
+ * connectivity drops mid-refresh. Any uncached or non-shell same-origin asset
+ * falls back to the network and refreshes under event.waitUntil().
+ */
+async function assetStrategy(event, request) {
   const cache = await caches.open(CACHE);
   const cached = await cache.match(request);
 
-  const network = fetch(request)
-    .then((response) => {
-      if (response && response.ok && response.type === 'basic') {
-        cache.put(request, response.clone());
-      }
-      return response;
-    })
-    .catch(() => null);
+  if (cached) {
+    if (!SHELL_URLS.has(request.url)) {
+      event.waitUntil(
+        fetch(request)
+          .then((response) => {
+            if (response && response.ok && response.type === 'basic') {
+              return cache.put(request, response.clone());
+            }
+          })
+          .catch(() => null)
+      );
+    }
+    return cached;
+  }
 
-  if (cached) return cached;
-
-  const response = await network;
-  return response || offlineResponse();
+  try {
+    const response = await fetch(request);
+    if (response && response.ok && response.type === 'basic') {
+      event.waitUntil(cache.put(request, response.clone()));
+    }
+    return response || offlineResponse();
+  } catch (e) {
+    return offlineResponse();
+  }
 }
 
 function offlineResponse() {

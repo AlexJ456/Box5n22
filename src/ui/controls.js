@@ -6,11 +6,12 @@
 
 import { el } from '../dom.js';
 
-export function toggle(checked, onChange, disabled) {
+export function toggle(checked, onChange, disabled, label) {
   const input = el('input', {
     type: 'checkbox',
     checked,
     disabled,
+    'aria-label': label || undefined,
     onchange: (e) => onChange(e.target.checked)
   });
   return el('label', { class: 'switch' }, [input, el('span', { class: 'switch__track' })]);

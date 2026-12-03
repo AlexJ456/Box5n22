@@ -99,6 +99,7 @@ export function history(app) {
     Object.assign(app.settings, sanitizeSettings(incoming));
     app.save();
     app.setBrightness(app.settings.brightness);
+    app.applyTheme();
     audio.setMode(app.settings.sound);
     haptics.setEnabled(app.settings.haptics);
   }

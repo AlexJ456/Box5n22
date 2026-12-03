@@ -233,7 +233,7 @@ h1, h2, h3 { margin: 0; font-weight: 500; letter-spacing: -0.01em; }
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  animation: screen-in 420ms var(--ease) both;
+  animation: screen-in 420ms var(--ease) backwards;
 }
 
 @keyframes screen-in {
@@ -711,10 +711,6 @@ button:disabled { cursor: default; }
 }
 
 /* ==========================================================================
-   Pills (duration / rounds presets)
-   ========================================================================== */
-
-/* ==========================================================================
    Slider
    ========================================================================== */
 
@@ -881,6 +877,7 @@ input[type="range"]::-moz-range-thumb {
   letter-spacing: 0.1em;
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
+  contain: layout style;
 }
 
 .session__stage {
@@ -927,24 +924,22 @@ input[type="range"]::-moz-range-thumb {
   aspect-ratio: 1;
   display: grid;
   place-items: center;
-  /* The one colour of the guide, as a hex and as a bare triple for the
-     gradients' rgba(). Nothing writes these at runtime. */
+  contain: layout style;
+  /* The colour of the guide. Fixed when phaseColours is off; switched cleanly
+     at phase boundaries via data-phase when phaseColours is on. */
   --c: var(--ph-inhale);
 }
 
-/* Registered so it can be transitioned: with phase colours on, the whole guide
-   crossfades into each phase's colour at the boundary. */
-@property --c {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: #f97316;
-}
-
-.ring--phased { transition: --c 700ms ease; }
+/* Phase colours switch cleanly on --c (one paint for the gradients rather than
+   re-rasterising them every frame via a registered @property transition), while
+   lightweight text and track border colours still ease smoothly. */
 .ring--phased[data-phase="in"] { --c: var(--ph-in); }
 .ring--phased[data-phase="hold"] { --c: var(--ph-hold); }
 .ring--phased[data-phase="out"] { --c: var(--ph-out); }
 .ring--phased[data-phase="wait"] { --c: var(--ph-wait); }
+.ring--phased .ring__phase,
+.ring--phased .ring__count { transition: color 350ms var(--ease); }
+.ring--phased.ring--square .ring__track { transition: border-color 350ms var(--ease); }
 /* The countdown follows too, lifted toward white so it stays the easiest
    thing on screen to read. */
 .ring--phased .ring__count { color: color-mix(in oklab, var(--c) 65%, white); }
@@ -1027,12 +1022,16 @@ input[type="range"]::-moz-range-thumb {
   pointer-events: none;
 }
 
+/* Isolated on its own layer so 1-second countdown text updates never trigger
+   parent layout or overlap re-compositing over the animated orb and glow. */
 .ring__label {
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
+  contain: layout style;
+  transform: translateZ(0);
 }
 
 .ring__phase {
@@ -1048,7 +1047,10 @@ input[type="range"]::-moz-range-thumb {
   line-height: 1.1;
   color: var(--countdown);
   font-variant-numeric: tabular-nums;
+  min-width: 3ch;
   min-height: 1.1em;
+  text-align: center;
+  contain: layout style;
 }
 
 /* The square guide (settings.guide = 'square', four-phase patterns only). The
@@ -1071,10 +1073,12 @@ input[type="range"]::-moz-range-thumb {
   inset: calc(3% + 1px);
   pointer-events: none;
 }
-.ring__tracer-x,
-.ring__tracer-y {
+/* Rests at the bottom-left corner (where Inhale begins) so the dot does not
+   teleport from the top-left when the lead-in finishes. */
+.ring__tracer-pos {
   position: absolute;
   inset: 0;
+  transform: translate(0%, 100%);
   will-change: transform;
 }
 .ring__tracer-dot {
@@ -1135,8 +1139,7 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .dot {
-  /* Its own, not inherited: --c is registered, so outside the ring it would
-     otherwise resolve to the registration's initial orange in every theme. */
+  /* Outside .ring, so each dot declares its own --c. */
   --c: var(--ph-inhale);
   display: flex;
   flex-direction: column;
@@ -1154,16 +1157,31 @@ input[type="range"]::-moz-range-thumb {
 .dots--phased .dot[data-kind="wait"] { --c: var(--ph-wait); }
 
 .dot__mark {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--c);
   transform: scale(1);
-  transition: transform 400ms var(--ease), box-shadow 400ms var(--ease);
+  transition: transform 400ms var(--ease);
+}
+/* Pre-rendered glow faded with opacity so phase turns stay on the compositor
+   instead of repainting box-shadow every frame. */
+.dot__mark::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  box-shadow: 0 0 12px var(--c);
+  opacity: 0;
+  transition: opacity 400ms var(--ease);
+  pointer-events: none;
 }
 .dot.is-active .dot__mark {
   transform: scale(1.5);
-  box-shadow: 0 0 12px var(--c);
+}
+.dot.is-active .dot__mark::after {
+  opacity: 1;
 }
 
 .dot__label {
@@ -1397,7 +1415,6 @@ input[type="range"]::-moz-range-thumb {
   .ex__desc { font-size: 0.85rem; }
   .ex__pattern { font-size: 0.84rem; padding: 5px 11px; }
 
-  .pill { font-size: 1rem; }
   .btn { font-size: 1.08rem; }
 
   /* The session screen gains the most from a big display. */
@@ -1441,7 +1458,6 @@ input[type="range"]::-moz-range-thumb {
   .ex { padding: 17px 20px; }
   .ex-list { gap: 10px; }
   .block { margin-bottom: 26px; }
-  .pill { min-height: 52px; }
   .btn { min-height: 60px; }
   .home__foot { padding: 18px 0 26px; }
   .row { padding: 15px 4px; }

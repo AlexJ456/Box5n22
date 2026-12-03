@@ -27,3 +27,8 @@ test('every module under src/ is in the service worker precache list', () => {
 test('the service worker carries a semantic version', () => {
   assert.match(sw, /const VERSION = 'v\d+\.\d+\.\d+';/);
 });
+
+test('the service worker serves precached shell assets cache-first and uses waitUntil for cache writes', () => {
+  assert.match(sw, /SHELL_URLS\.has\(request\.url\)/);
+  assert.match(sw, /event\.waitUntil\(cache\.put\(/);
+});

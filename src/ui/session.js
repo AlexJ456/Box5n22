@@ -55,7 +55,8 @@ export function session(app, props) {
   const ring = createRing({
     showCountdown: settings.countdown,
     square: settings.guide === 'square' && phases.length === 4,
-    phased: settings.phaseColours
+    phased: settings.phaseColours,
+    initialPhase: phases[0] ? phases[0].kind : null
   });
 
   const dots = phases.map((phase) =>
@@ -154,11 +155,14 @@ export function session(app, props) {
     }
   }
 
+  let completedNaturally = false;
+
   function onPhase({ index, phase, phaseElapsed, isFinal, initial, skipped, resynced }) {
     if (isFinal) {
       // The session is over on this instant. `phase` is the one that just
       // completed; leaving the ring showing it is more honest than flashing up
       // the phase the session never breathes.
+      completedNaturally = true;
       audio.completeCue();
       haptics.complete();
       return;
@@ -255,6 +259,7 @@ export function session(app, props) {
       pausedAway = true;
     } else if (leadAway) {
       leadAway = false;
+      audio.resume();
       begin();
     } else if (pausedAway) {
       pausedAway = false;
@@ -329,6 +334,7 @@ export function session(app, props) {
 
   function unlockSound() {
     audio.unlock();
+    if (settings.sound === 'ambient') audio.warmAmbient();
     if (settings.sound === 'voice') voice.prime();
   }
 
@@ -342,30 +348,35 @@ export function session(app, props) {
 
   audio.setMode(settings.sound);
   haptics.setEnabled(settings.haptics);
-  wakelock.request(onWakeLockDenied);
-  wake();
 
   if (props.tapToStart) {
     tapScreen = el('button', { class: 'tap-start', type: 'button', onclick: tapToBegin }, [
       el('div', {}, [exercise.name, el('span', {}, 'tap to begin')])
     ]);
     root.append(tapScreen);
-  } else {
-    // Already inside the Start tap from the home screen.
-    unlockSound();
-    begin();
   }
 
   return {
     el: root,
+    mount() {
+      wakelock.request(onWakeLockDenied);
+      wake();
+      if (!props.tapToStart) {
+        // Already inside the Start tap from the home screen; run after mount so
+        // animations never start on detached nodes when lead-in is off.
+        unlockSound();
+        begin();
+      }
+    },
     destroy() {
       off.forEach((fn) => fn());
       engine.dispose();
+      ring.destroy();
       clearTimeout(sleepTimer);
       clearTimeout(leadTimer);
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('visibilitychange', onVisibility);
-      audio.stop();
+      if (!completedNaturally) audio.stop();
       voice.stop();
       haptics.stop();
       wakelock.release();
