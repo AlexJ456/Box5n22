@@ -39,6 +39,7 @@ function go(name, props = {}) {
   viewEl.append(current.el);
   watchView(name);
   syncScrollLocks();
+  if (current.mount) current.mount();
 }
 
 /* ------------------------------------------------------------ scroll lock -

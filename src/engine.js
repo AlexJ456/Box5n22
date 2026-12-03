@@ -144,6 +144,17 @@ export function endTimeFor(rungs, config) {
 }
 
 /**
+ * The phase duration actually in force at the end of `elapsed` seconds.
+ * Stepping back by EPS keeps an exact cycle boundary on the cycle that just
+ * finished rather than the unbreathed rung that starts on that instant.
+ */
+export function phaseDurationAt(rungs, elapsed) {
+  if (!Array.isArray(rungs) || rungs.length === 0) return 0;
+  const at = walk(rungs, Math.max(0, elapsed - EPS));
+  return at && at.phases.length ? at.phases[0].duration : 0;
+}
+
+/**
  * @param {object} [deps]  clocks and timers, injectable so tests can drive the
  *   engine deterministically: `now` (ms, monotonic), `wallNow` (ms, wall),
  *   `setTimeout`, `clearTimeout`.
@@ -167,7 +178,13 @@ export function createEngine(deps = {}) {
   function emit(event, payload) {
     const set = handlers.get(event);
     if (!set) return;
-    for (const fn of set) fn(payload);
+    for (const fn of set) {
+      try {
+        fn(payload);
+      } catch (err) {
+        console.error(`[engine] ${event} handler failed`, err);
+      }
+    }
   }
 
   /* ------------------------------------------------------------------ clock */
@@ -265,9 +282,8 @@ export function createEngine(deps = {}) {
    */
   function countdownFor(phase, remaining) {
     const hasHalf = phase.duration % 1 !== 0;
-    return hasHalf && remaining > Math.floor(phase.duration)
-      ? phase.duration
-      : Math.ceil(remaining);
+    if (hasHalf && remaining > Math.floor(phase.duration) + EPS) return phase.duration;
+    return Math.max(1, Math.ceil(remaining - EPS));
   }
 
   function frameOf(at) {
@@ -317,7 +333,10 @@ export function createEngine(deps = {}) {
       Math.floor(elapsed + EPS) + 1   // HUD second
     );
 
-    timer = setTimer(tick, Math.max(0, (next - elapsed) * 1000));
+    // Round fractional milliseconds up so real browser timers do not truncate
+    // down and wake a fraction of a millisecond early in a double-fire spin.
+    const delayMs = Math.max(0, Math.ceil((next - elapsed) * 1000 - 1e-6));
+    timer = setTimer(tick, delayMs);
   }
 
   function tick() {
@@ -326,13 +345,15 @@ export function createEngine(deps = {}) {
 
     const raw = elapsedSeconds();
     const done = raw >= s.endTime;
-    const at = positionAt(done ? s.endTime : raw);
-
-    emit('frame', frameOf(at));
 
     if (done) {
       // The phase that just completed, not the one the clock has rolled into.
       const last = positionAt(Math.max(0, s.endTime - 1e-6));
+      emit('frame', {
+        ...frameOf(last),
+        elapsed: s.endTime,
+        seconds: Math.floor(s.endTime + EPS)
+      });
       emit('phase', {
         index: last.index,
         phase: last.phase,
@@ -345,6 +366,9 @@ export function createEngine(deps = {}) {
       finish(true);
       return;
     }
+
+    const at = positionAt(raw);
+    emit('frame', frameOf(at));
 
     if (at.ordinal !== s.ordinal) {
       const skipped = Math.max(0, at.ordinal - s.ordinal - 1);

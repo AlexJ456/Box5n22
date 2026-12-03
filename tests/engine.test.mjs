@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createEngine, endTimeFor } from '../src/engine.js';
+import { createEngine, endTimeFor, phaseDurationAt } from '../src/engine.js';
 import { virtualClock } from './helpers.mjs';
 
 const box = (t) => [
@@ -166,4 +166,51 @@ test('a user stop records an incomplete session at the current time', () => {
   engine.end();
   assert.deepEqual(ends[0], { completed: false, seconds: 33, rounds: 2, mode: 'time' });
   assert.equal(engine.active, false);
+});
+
+test('countdownFor stays consistent with schedule across EPS boundaries (never skips a digit)', () => {
+  const { clock, engine, frames } = harness({ phases: box(4), ...time(0) });
+  // Land 0.5ns before the 1s boundary (remaining = 3 + 5e-10, inside EPS = 1e-9).
+  clock.jump(1000 - 5e-7);
+  engine.foreground();
+  assert.equal(frames[frames.length - 1].countdown, 3, 'matches schedule EPS instead of stalling on 4');
+
+  // Verify a full 4s phase produces every digit in order without skipping.
+  const full = harness({ phases: box(4), ...time(0) });
+  full.clock.advance(3999);
+  const digits = [...new Set(full.frames.map((f) => f.countdown))];
+  assert.deepEqual(digits, [4, 3, 2, 1]);
+});
+
+test('a throwing listener does not kill the session timer loop', () => {
+  const clock = virtualClock();
+  const engine = createEngine(clock);
+  const seen = [];
+  const prevError = console.error;
+  console.error = () => {};
+  try {
+    engine.on('phase', () => { throw new Error('boom'); });
+    engine.on('phase', (p) => seen.push(p.index));
+    engine.start({ phases: box(4), ...time(0) });
+    clock.advance(12000);
+    assert.deepEqual(seen, [0, 1, 2, 3]);
+  } finally {
+    console.error = prevError;
+  }
+});
+
+test('phaseDurationAt reports the cycle actually breathed at exact rung boundaries', () => {
+  // LADDER cycles: 0..16, 16..32, 32..48, 48..64 (4s); 64..84 (5s); 124..148, 148..172, 172..196 (6s).
+  assert.equal(phaseDurationAt(LADDER, 60), 4, '60s ends during the 48..64s 4s cycle');
+  assert.equal(phaseDurationAt(LADDER, 64), 4, 'exact 64s boundary finishes the 4s cycle');
+  assert.equal(phaseDurationAt(LADDER, 65), 5, '65s is inside the 5s cycle');
+  assert.equal(phaseDurationAt(LADDER, 190), 6, '190s is inside the 6s cycle');
+});
+
+test('the final frame on session completion stays on the completed phase instead of rolling over', () => {
+  const { clock, frames } = harness({ phases: box(4), ...time(60) });
+  clock.advance(60000);
+  const last = frames[frames.length - 1];
+  assert.equal(last.phase.kind, 'out');
+  assert.equal(last.seconds, 60);
 });

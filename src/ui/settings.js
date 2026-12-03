@@ -122,7 +122,7 @@ export function settings(app) {
           toggle(s.leadIn, (value) => {
             s.leadIn = value;
             app.save();
-          })
+          }, false, 'Lead-in')
         ),
         row(
           'Countdown',
@@ -130,7 +130,7 @@ export function settings(app) {
           toggle(s.countdown, (value) => {
             s.countdown = value;
             app.save();
-          })
+          }, false, 'Countdown')
         ),
         row(
           'Haptics',
@@ -144,7 +144,8 @@ export function settings(app) {
               haptics.setEnabled(value);
               app.save();
             },
-            !haptics.supported
+            !haptics.supported,
+            'Haptics'
           ),
           { disabled: !haptics.supported }
         ),
@@ -155,7 +156,7 @@ export function settings(app) {
             s.sleepMode = value;
             dimRow.hidden = !value;
             app.save();
-          })
+          }, false, 'Sleep mode')
         )
       ]),
 
@@ -198,7 +199,7 @@ export function settings(app) {
           toggle(s.phaseColours, (value) => {
             s.phaseColours = value;
             app.save();
-          })
+          }, false, 'Phase colours')
         ),
         row(
           'Guide',

@@ -35,14 +35,14 @@
  * both gradients. Now re-calling it costs nothing but the animations it seeks.
  *
  * Colour came back once, as an opt-in (settings.phaseColours): `setPhase`
- * writes the phase kind to `data-phase` and the stylesheet crossfades `--c` to
- * that phase's colour. That is one attribute write and one ~700ms repaint of the
- * gradients per phase boundary — never one per frame, and with the option off
- * it costs nothing at all.
+ * writes the phase kind to `data-phase` and the stylesheet switches `--c`
+ * cleanly at the boundary (one paint of the gradients rather than a per-frame
+ * custom-property transition), while smoothly transitioning the lightweight
+ * labels and track border. With the option off it costs nothing at all.
  *
- * Seeking via `currentTime` is what lets the session catch up exactly after a
- * pause or a spell in the background: the animation is placed at the position
- * the clock says it should be at, rather than restarted from the top.
+ * Seeking via a negative animation `delay` is what lets the session catch up
+ * exactly after a pause or a spell in the background while keeping animations
+ * aligned on the compositor's start timestamp.
  */
 
 import { el } from '../dom.js';
@@ -90,10 +90,10 @@ const ARC_LEFT = ['rotate(45deg)', 'rotate(45deg)', 'rotate(225deg)'];
 /**
  * The square guide: a dot travelling one side of a square per phase,
  * clockwise from the bottom-left — inhale up the left, hold along the top,
- * exhale down the right, wait back along the bottom. The dot is carried by two
- * nested full-size boxes, one moved in x and one in y, so a `translate()` of
- * 100% is exactly the side of the square at any size and the travel stays a
- * compositor transform.
+ * exhale down the right, wait back along the bottom. The dot is carried by a
+ * single full-size box animated with `translate(x%, y%)`, so 100% is exactly
+ * the side of the square at any size and the travel stays one compositor
+ * transform.
  *
  * The corners are sharp right angles, so each phase is one straight side from
  * corner to corner and the dot lands on a corner exactly at the phase boundary
@@ -109,14 +109,11 @@ const CORNERS = [
   [100, 100]
 ];
 
-/** `{ x, y }` keyframe lists for phase `i`'s side of the square. */
+/** Transform keyframes for phase `i`'s side of the square. */
 function sidePath(i) {
   const [x0, y0] = CORNERS[i % 4];
   const [x1, y1] = CORNERS[(i + 1) % 4];
-  return {
-    x: [`translateX(${x0}%)`, `translateX(${x1}%)`],
-    y: [`translateY(${y0}%)`, `translateY(${y1}%)`]
-  };
+  return [`translate(${x0}%, ${y0}%)`, `translate(${x1}%, ${y1}%)`];
 }
 
 /** Built once: the four sides never change, only how long each takes. */
@@ -130,26 +127,29 @@ const lerp = ([from, to], t) => from + (to - from) * t;
  * @param {boolean} [options.square]  the square guide; only meaningful for a
  *   four-phase pattern, which the caller decides
  * @param {boolean} [options.phased]  a colour per phase, from the stylesheet
+ * @param {string}  [options.initialPhase]  initial phase kind so phased mode
+ *   starts in its first colour without flashing on turn 1
  */
-export function createRing({ showCountdown, square = false, phased = false }) {
+export function createRing({ showCountdown, square = false, phased = false, initialPhase = null }) {
   const glow = el('div', { class: 'ring__glow' });
 
   const track = el('div', { class: 'ring__track' });
 
   const arcRight = el('div', { class: 'ring__arc-fill' });
   const arcLeft = el('div', { class: 'ring__arc-fill' });
-  const arc = el('div', { class: 'ring__arc' }, [
-    el('div', { class: 'ring__arc-half ring__arc-half--r' }, [arcRight]),
-    el('div', { class: 'ring__arc-half ring__arc-half--l' }, [arcLeft])
-  ]);
+  const arc = square
+    ? null
+    : el('div', { class: 'ring__arc' }, [
+      el('div', { class: 'ring__arc-half ring__arc-half--r' }, [arcRight]),
+      el('div', { class: 'ring__arc-half ring__arc-half--l' }, [arcLeft])
+    ]);
 
   const orb = el('div', { class: 'ring__orb' });
 
   const dot = el('div', { class: 'ring__tracer-dot' });
   const halo = el('div', { class: 'ring__tracer-pulse' });
-  const tracerY = el('div', { class: 'ring__tracer-y' }, [halo, dot]);
-  const tracerX = el('div', { class: 'ring__tracer-x' }, [tracerY]);
-  const tracer = square ? el('div', { class: 'ring__tracer' }, [tracerX]) : null;
+  const tracerPos = el('div', { class: 'ring__tracer-pos' }, [halo, dot]);
+  const tracer = square ? el('div', { class: 'ring__tracer' }, [tracerPos]) : null;
 
   const phaseText = el('div', { class: 'ring__phase', 'aria-live': 'polite' });
   const countText = el('div', { class: 'ring__count' });
@@ -158,13 +158,18 @@ export function createRing({ showCountdown, square = false, phased = false }) {
   const classes = ['ring'];
   if (square) classes.push('ring--square');
   if (phased) classes.push('ring--phased');
-  const root = el('div', { class: classes.join(' '), role: 'img' }, [
-    glow,
-    track,
-    square ? tracer : arc,
-    orb,
-    el('div', { class: 'ring__label' }, [phaseText, countText])
-  ]);
+  const root = el(
+    'div',
+    { class: classes.join(' '), role: 'region', 'aria-label': 'Breathing guide' },
+    [
+      glow,
+      track,
+      square ? tracer : arc,
+      orb,
+      el('div', { class: 'ring__label' }, [phaseText, countText])
+    ]
+  );
+  if (phased && initialPhase) root.dataset.phase = initialPhase;
 
   // Cached so we only touch the DOM when the rendered value actually changes.
   let lastPhase = '';
@@ -175,15 +180,37 @@ export function createRing({ showCountdown, square = false, phased = false }) {
   // pulse short.
   let pulses = [];
 
-  function play(node, keyframes, durationMs, seekMs, easing) {
-    const anim = node.animate(keyframes, { duration: durationMs, easing, fill: 'both' });
-    anim.currentTime = Math.min(Math.max(seekMs, 0), durationMs);
-    running.push(anim);
+  /**
+   * Start a compositor animation seeked to `seekMs` via a negative delay rather
+   * than mutating `currentTime` right after `animate()`. Keeping the animation
+   * in its pending-play state lets the compositor align every animation created
+   * in the same turn onto one start timestamp.
+   */
+  function play(list, node, keyframes, durationMs, seekMs, easing) {
+    const clamped = Math.min(Math.max(seekMs, 0), durationMs);
+    const anim = node.animate(keyframes, {
+      duration: durationMs,
+      delay: -clamped,
+      easing,
+      fill: 'both'
+    });
+    list.push(anim);
+    return anim;
+  }
+
+  /** Hold a static phase (hold / wait) at a fixed transform & opacity without ticking. */
+  function hold(list, node, frame) {
+    const anim = node.animate([frame, frame], { duration: 1, fill: 'both' });
+    list.push(anim);
     return anim;
   }
 
   function setPaused(paused) {
     for (const anim of running) {
+      if (paused) anim.pause();
+      else anim.play();
+    }
+    for (const anim of pulses) {
       if (paused) anim.pause();
       else anim.play();
     }
@@ -196,7 +223,6 @@ export function createRing({ showCountdown, square = false, phased = false }) {
       if (name === lastPhase) return;
       lastPhase = name;
       phaseText.textContent = name;
-      root.setAttribute('aria-label', `${name} phase`);
     },
 
     setCountdown(text) {
@@ -222,12 +248,10 @@ export function createRing({ showCountdown, square = false, phased = false }) {
      * to know which side to travel.
      */
     setPhase(kind, durationMs, seekMs, paused, index = 0) {
-      for (const anim of running) anim.cancel();
-      running = [];
-
       if (phased && root.dataset.phase !== kind) root.dataset.phase = kind;
 
       const [from, to] = FULLNESS[kind] || FULLNESS.wait;
+      const next = [];
 
       /* ---------------------------------------------------------- breath */
 
@@ -238,32 +262,50 @@ export function createRing({ showCountdown, square = false, phased = false }) {
       const scale = reduced ? [REDUCED_SCALE, REDUCED_SCALE] : ORB;
       const fade = reduced ? FADE : ORB_FADE;
 
-      play(orb, {
-        transform: [`scale(${lerp(scale, from)})`, `scale(${lerp(scale, to)})`],
-        opacity: [lerp(fade, from), lerp(fade, to)]
-      }, durationMs, seekMs, BREATH_EASE);
-
-      // Left to the stylesheet under reduced motion: a glow that still swelled
-      // and faded every breath would be the pulse the setting asks us to drop.
-      if (!reduced) {
-        play(glow, {
-          transform: [`scale(${lerp(GLOW, from)})`, `scale(${lerp(GLOW, to)})`],
-          opacity: [lerp(FADE, from), lerp(FADE, to)]
+      if (from === to) {
+        hold(next, orb, {
+          transform: `scale(${lerp(scale, from)})`,
+          opacity: lerp(fade, from)
+        });
+        if (!reduced) {
+          hold(next, glow, {
+            transform: `scale(${lerp(GLOW, from)})`,
+            opacity: lerp(FADE, from)
+          });
+        }
+      } else {
+        play(next, orb, {
+          transform: [`scale(${lerp(scale, from)})`, `scale(${lerp(scale, to)})`],
+          opacity: [lerp(fade, from), lerp(fade, to)]
         }, durationMs, seekMs, BREATH_EASE);
+
+        // Left to the stylesheet under reduced motion: a glow that still swelled
+        // and faded every breath would be the pulse the setting asks us to drop.
+        if (!reduced) {
+          play(next, glow, {
+            transform: [`scale(${lerp(GLOW, from)})`, `scale(${lerp(GLOW, to)})`],
+            opacity: [lerp(FADE, from), lerp(FADE, to)]
+          }, durationMs, seekMs, BREATH_EASE);
+        }
       }
 
       /* ------------------------------------------------------- arc / dot */
 
       if (square) {
-        const side = SIDES[index % 4];
-        play(tracerX, { transform: side.x }, durationMs, seekMs, 'linear');
-        play(tracerY, { transform: side.y }, durationMs, seekMs, 'linear');
+        play(next, tracerPos, { transform: SIDES[index % 4] }, durationMs, seekMs, 'linear');
       } else {
-        play(arcRight, { transform: ARC_RIGHT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
-        play(arcLeft, { transform: ARC_LEFT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
+        play(next, arcRight, { transform: ARC_RIGHT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
+        play(next, arcLeft, { transform: ARC_LEFT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
       }
 
-      if (paused) setPaused(true);
+      if (paused) {
+        for (const anim of next) anim.pause();
+      }
+
+      // Cancel old animations only after their replacements are attached so
+      // elements never briefly revert to their CSS rest state between phases.
+      for (const anim of running) anim.cancel();
+      running = next;
     },
 
     /**
@@ -273,8 +315,7 @@ export function createRing({ showCountdown, square = false, phased = false }) {
      */
     pulse() {
       if (!square) return;
-      for (const anim of pulses) anim.cancel();
-      pulses = [
+      const next = [
         dot.animate(
           { transform: ['scale(1)', 'scale(1.8)', 'scale(1)'], offset: [0, 0.3, 1] },
           { duration: PULSE_MS, easing: 'ease-out' }
@@ -284,8 +325,17 @@ export function createRing({ showCountdown, square = false, phased = false }) {
           { duration: PULSE_MS, easing: 'ease-out' }
         )
       ];
+      for (const anim of pulses) anim.cancel();
+      pulses = next;
     },
 
-    setPaused
+    setPaused,
+
+    destroy() {
+      for (const anim of running) anim.cancel();
+      for (const anim of pulses) anim.cancel();
+      running = [];
+      pulses = [];
+    }
   };
 }

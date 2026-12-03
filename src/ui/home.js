@@ -139,7 +139,7 @@ export function home(app) {
    * over raw seconds, so it can only ever land on a value the exercise
    * actually supports — including Coherent's half-seconds.
    */
-  function phaseSliderBody(spec, steps, sheet, onMove) {
+  function phaseSliderBody(spec, steps, sheet, onMove, includeDone = true) {
     const current = sliderValue(getExercise(settings.exercise), settings);
     const readout = el('div', { class: 'sheet__readout' }, `${num(current)}s`);
 
@@ -165,11 +165,13 @@ export function home(app) {
         el('div', { class: 'sheet__scale' }, `${num(steps[steps.length - 1])}s`)
       ]),
       input,
-      el(
-        'button',
-        { class: 'btn', type: 'button', onclick: () => sheet.close() },
-        'Done'
-      )
+      includeDone
+        ? el(
+          'button',
+          { class: 'btn', type: 'button', onclick: () => sheet.close() },
+          'Done'
+        )
+        : null
     ]);
   }
 
@@ -239,7 +241,7 @@ export function home(app) {
         el('div', {}, 'Ladder'),
         el('div', { class: 'row__note' }, 'Phase time rises over the session')
       ]),
-      toggle(L.on, (on) => { L.on = on; commit(); })
+      toggle(L.on, (on) => { L.on = on; commit(); }, false, 'Ladder')
     ]);
 
     details.append(to.el, step, every.el, note);
@@ -268,7 +270,7 @@ export function home(app) {
     // sheet on a pick as usual, and the block has its own Done.
     function body(mode) {
       const picker = mode === 'slider'
-        ? phaseSliderBody(spec, steps, sheet, () => ladder && ladder.refresh())
+        ? phaseSliderBody(spec, steps, sheet, () => ladder && ladder.refresh(), !ladder)
         : sheet.list;
       if (!ladder) return mode === 'slider' ? picker : null;
       return el('div', {}, [picker, ladder.el]);
