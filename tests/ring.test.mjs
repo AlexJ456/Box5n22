@@ -1,0 +1,220 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRing } from '../src/ui/ring.js';
+
+/**
+ * Minimal DOM + Web Animations mock so createRing() can be exercised directly
+ * in Node without a browser, recording every animate() call and lifecycle call.
+ */
+function createMockDom() {
+  const animations = [];
+
+  class MockNode {
+    constructor(tag) {
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this.className = '';
+      this.textContent = '';
+      this.hidden = false;
+      this.dataset = {};
+      this.attrs = new Map();
+      this.children = [];
+      this.animations = [];
+      this.style = {
+        setProperty() {}
+      };
+    }
+
+    setAttribute(key, value) {
+      this.attrs.set(key, String(value));
+    }
+
+    append(...nodes) {
+      for (const n of nodes) this.children.push(n);
+    }
+
+    animate(keyframes, options) {
+      const anim = {
+        node: this,
+        className: this.className,
+        keyframes,
+        options,
+        paused: false,
+        cancelled: false,
+        pause() { this.paused = true; },
+        play() { this.paused = false; },
+        cancel() { this.cancelled = true; }
+      };
+      this.animations.push(anim);
+      animations.push(anim);
+      return anim;
+    }
+  }
+
+  const rootClasses = new Set();
+  const mockDocument = {
+    documentElement: {
+      classList: {
+        add: (c) => rootClasses.add(c),
+        remove: (c) => rootClasses.delete(c),
+        contains: (c) => rootClasses.has(c)
+      }
+    },
+    createElement: (tag) => new MockNode(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) })
+  };
+
+  return { mockDocument, animations };
+}
+
+function withMockDom(fn) {
+  const prevDocument = globalThis.document;
+  const env = createMockDom();
+  globalThis.document = env.mockDocument;
+  try {
+    return fn(env);
+  } finally {
+    globalThis.document = prevDocument;
+  }
+}
+
+const activeOf = (animations, className) =>
+  animations.filter((a) => !a.cancelled && a.className === className);
+
+test('square guide syncs inner box, glow, and tracer dot with linear easing on inhale and exhale', () => {
+  withMockDom(({ animations }) => {
+    const ring = createRing({ showCountdown: true, square: true });
+
+    // Inhale (index 0): bottom-left -> top-left, inner box grows 0.46 -> 1.
+    ring.setPhase('in', 4000, 0, false, 0);
+    const [orbIn] = activeOf(animations, 'ring__orb');
+    const [glowIn] = activeOf(animations, 'ring__glow');
+    const [dotIn] = activeOf(animations, 'ring__tracer-pos');
+
+    assert.equal(orbIn.options.easing, 'linear');
+    assert.equal(glowIn.options.easing, 'linear');
+    assert.equal(dotIn.options.easing, 'linear');
+    assert.equal(orbIn.options.duration, 4000);
+    assert.equal(glowIn.options.duration, 4000);
+    assert.equal(dotIn.options.duration, 4000);
+    assert.equal(orbIn.options.delay, 0);
+    assert.equal(glowIn.options.delay, 0);
+    assert.equal(dotIn.options.delay, 0);
+    assert.equal(orbIn.options.fill, 'both');
+    assert.deepEqual(orbIn.keyframes.transform, ['scale(0.46)', 'scale(1)']);
+    assert.deepEqual(dotIn.keyframes.transform, ['translate(0%, 100%)', 'translate(0%, 0%)']);
+
+    // Exhale (index 2): top-right -> bottom-right, inner box shrinks 1 -> 0.46.
+    ring.setPhase('out', 10000, 0, false, 2);
+    assert.equal(orbIn.cancelled, true, 'previous inhale animation is cancelled');
+    assert.equal(glowIn.cancelled, true);
+    assert.equal(dotIn.cancelled, true);
+
+    const [orbOut] = activeOf(animations, 'ring__orb');
+    const [glowOut] = activeOf(animations, 'ring__glow');
+    const [dotOut] = activeOf(animations, 'ring__tracer-pos');
+
+    assert.equal(orbOut.options.easing, 'linear');
+    assert.equal(glowOut.options.easing, 'linear');
+    assert.equal(dotOut.options.easing, 'linear');
+    assert.equal(orbOut.options.duration, 10000);
+    assert.equal(glowOut.options.duration, 10000);
+    assert.equal(dotOut.options.duration, 10000);
+    assert.deepEqual(orbOut.keyframes.transform, ['scale(1)', 'scale(0.46)']);
+    assert.deepEqual(dotOut.keyframes.transform, ['translate(100%, 0%)', 'translate(100%, 100%)']);
+
+    ring.destroy();
+  });
+});
+
+test('square guide holds inner box static on hold/wait while tracer dot runs linear', () => {
+  withMockDom(({ animations }) => {
+    const ring = createRing({ showCountdown: false, square: true });
+
+    ring.setPhase('hold', 4000, 0, false, 1);
+    const [orbHold] = activeOf(animations, 'ring__orb');
+    const [glowHold] = activeOf(animations, 'ring__glow');
+    const [dotHold] = activeOf(animations, 'ring__tracer-pos');
+
+    assert.equal(orbHold.options.duration, 1);
+    assert.equal(orbHold.keyframes[0].transform, 'scale(1)');
+    assert.equal(glowHold.options.duration, 1);
+    assert.equal(dotHold.options.easing, 'linear');
+    assert.equal(dotHold.options.duration, 4000);
+    assert.deepEqual(dotHold.keyframes.transform, ['translate(0%, 0%)', 'translate(100%, 0%)']);
+
+    ring.setPhase('wait', 4000, 0, false, 3);
+    const [orbWait] = activeOf(animations, 'ring__orb');
+    const [dotWait] = activeOf(animations, 'ring__tracer-pos');
+
+    assert.equal(orbWait.options.duration, 1);
+    assert.equal(orbWait.keyframes[0].transform, 'scale(0.46)');
+    assert.equal(dotWait.options.easing, 'linear');
+    assert.deepEqual(dotWait.keyframes.transform, ['translate(100%, 100%)', 'translate(0%, 100%)']);
+
+    ring.destroy();
+  });
+});
+
+test('square guide mid-phase seek and reduced motion keep animations aligned', () => {
+  withMockDom(({ mockDocument, animations }) => {
+    const ring = createRing({ showCountdown: true, square: true });
+
+    // Mid-phase resume at 1500ms into a 4000ms inhale.
+    ring.setPhase('in', 4000, 1500, false, 0);
+    const [orb] = activeOf(animations, 'ring__orb');
+    const [glow] = activeOf(animations, 'ring__glow');
+    const [dot] = activeOf(animations, 'ring__tracer-pos');
+
+    assert.equal(orb.options.delay, -1500);
+    assert.equal(glow.options.delay, -1500);
+    assert.equal(dot.options.delay, -1500);
+    assert.equal(orb.options.easing, 'linear');
+    assert.equal(dot.options.easing, 'linear');
+
+    // Reduced motion holds scale fixed and fades opacity linearly in sync with the dot.
+    mockDocument.documentElement.classList.add('reduce-motion');
+    ring.setPhase('out', 4000, 500, false, 2);
+    const [orbReduced] = activeOf(animations, 'ring__orb');
+    const glowReduced = activeOf(animations, 'ring__glow');
+    const [dotReduced] = activeOf(animations, 'ring__tracer-pos');
+
+    assert.equal(orbReduced.options.easing, 'linear');
+    assert.equal(orbReduced.options.delay, -500);
+    assert.deepEqual(orbReduced.keyframes.transform, ['scale(0.86)', 'scale(0.86)']);
+    assert.deepEqual(orbReduced.keyframes.opacity, [1, 0.35]);
+    assert.equal(glowReduced.length, 0, 'glow is not animated under reduced motion');
+    assert.equal(dotReduced.options.easing, 'linear');
+    assert.equal(dotReduced.options.delay, -500);
+
+    ring.destroy();
+  });
+});
+
+test('orb guide preserves ease-in-out-sine on orb and glow while arcs remain linear', () => {
+  withMockDom(({ animations }) => {
+    const ring = createRing({ showCountdown: true, square: false });
+
+    ring.setPhase('in', 5000, 0, false, 0);
+    const [orb] = activeOf(animations, 'ring__orb');
+    const [glow] = activeOf(animations, 'ring__glow');
+    const arcs = activeOf(animations, 'ring__arc-fill');
+
+    assert.equal(orb.options.easing, 'cubic-bezier(0.37, 0, 0.63, 1)');
+    assert.equal(glow.options.easing, 'cubic-bezier(0.37, 0, 0.63, 1)');
+    assert.equal(arcs.length, 2);
+    for (const arc of arcs) {
+      assert.equal(arc.options.easing, 'linear');
+      assert.equal(arc.options.duration, 5000);
+    }
+
+    ring.setPhase('out', 5000, 250, false, 1);
+    const [orbOut] = activeOf(animations, 'ring__orb');
+    const [glowOut] = activeOf(animations, 'ring__glow');
+    assert.equal(orbOut.options.easing, 'cubic-bezier(0.37, 0, 0.63, 1)');
+    assert.equal(glowOut.options.easing, 'cubic-bezier(0.37, 0, 0.63, 1)');
+    assert.equal(orbOut.options.delay, -250);
+
+    ring.destroy();
+  });
+});

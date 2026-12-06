@@ -14,7 +14,7 @@
  *   cross-origin    left alone
  */
 
-const VERSION = 'v1.16.3';
+const VERSION = 'v1.16.4';
 const CACHE = `breathe-${VERSION}`;
 
 const SHELL = [
