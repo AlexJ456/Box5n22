@@ -190,7 +190,7 @@ export function createRing({ showCountdown, square = false, phased = false, init
     const clamped = Math.min(Math.max(seekMs, 0), durationMs);
     const anim = node.animate(keyframes, {
       duration: durationMs,
-      delay: -clamped,
+      delay: clamped ? -clamped : 0,
       easing,
       fill: 'both'
     });
@@ -261,6 +261,10 @@ export function createRing({ showCountdown, square = false, phased = false, init
       const reduced = document.documentElement.classList.contains('reduce-motion');
       const scale = reduced ? [REDUCED_SCALE, REDUCED_SCALE] : ORB;
       const fade = reduced ? FADE : ORB_FADE;
+      // The square guide traces each edge linearly from corner to corner; match
+      // that pace on the inner box and glow so expansion/contraction completes
+      // right as the dot reaches the corner instead of stalling in the last second.
+      const breathEase = square ? 'linear' : BREATH_EASE;
 
       if (from === to) {
         hold(next, orb, {
@@ -277,7 +281,7 @@ export function createRing({ showCountdown, square = false, phased = false, init
         play(next, orb, {
           transform: [`scale(${lerp(scale, from)})`, `scale(${lerp(scale, to)})`],
           opacity: [lerp(fade, from), lerp(fade, to)]
-        }, durationMs, seekMs, BREATH_EASE);
+        }, durationMs, seekMs, breathEase);
 
         // Left to the stylesheet under reduced motion: a glow that still swelled
         // and faded every breath would be the pulse the setting asks us to drop.
@@ -285,7 +289,7 @@ export function createRing({ showCountdown, square = false, phased = false, init
           play(next, glow, {
             transform: [`scale(${lerp(GLOW, from)})`, `scale(${lerp(GLOW, to)})`],
             opacity: [lerp(FADE, from), lerp(FADE, to)]
-          }, durationMs, seekMs, BREATH_EASE);
+          }, durationMs, seekMs, breathEase);
         }
       }
 
