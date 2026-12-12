@@ -158,7 +158,7 @@ export function session(app, props) {
 
   let completedNaturally = false;
 
-  function onPhase({ index, phase, phaseElapsed, isFinal, initial, skipped, resynced }) {
+  function onPhase({ index, phase, phaseElapsed, sampledAtMs, isFinal, initial, skipped, resynced }) {
     if (isFinal) {
       // The session is over on this instant. `phase` is the one that just
       // completed; leaving the ring showing it is more honest than flashing up
@@ -172,8 +172,10 @@ export function session(app, props) {
     ring.setPhaseName(phase.name);
     // A looping square can coast through ordinary turns. On resume or a
     // missed boundary, seek all its layers to the engine's position.
-    ring.setPhase(phase.kind, phase.duration * 1000, phaseElapsed * 1000,
-      engine.paused, index, resynced || skipped > 0);
+    ring.setPhase(phase.kind, phase.duration * 1000, phaseElapsed * 1000, engine.paused, index, {
+      sampledAtMs,
+      resync: resynced || skipped > 0
+    });
     dots.forEach((dot, i) => dot.classList.toggle('is-active', i === index));
 
     // `initial` opens the session, `resynced` is it coming back from a pause or
@@ -181,10 +183,6 @@ export function session(app, props) {
     // it was away. None has earned a cue — otherwise a couple of minutes in
     // another app come back as a burst of chimes.
     const crossed = !initial && !resynced && skipped === 0;
-
-    // The square's dot marks the start and every corner, but — like the chime
-    // — never a resume or a catch-up from the background.
-    if (crossed || initial) ring.pulse();
 
     // The pad gets every phase event, cue or not: it has to be seeked exactly
     // like the ring. Only a crossed boundary earns the swell.

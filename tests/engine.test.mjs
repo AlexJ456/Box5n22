@@ -63,6 +63,19 @@ test('phase boundaries land exactly on multiples of the phase length', () => {
   });
 });
 
+test('slow frame listeners do not move the phase timestamp or delay the next second', () => {
+  const { engine, clock, phases, frames } = harness({ phases: box(4), ...time(0) });
+  engine.on('frame', frame => {
+    if (frame.seconds === 4) clock.jump(500);
+  });
+  clock.advance(5000);
+  assert.equal(phases[0].sampledAtMs, 0);
+  assert.equal(phases[1].at, 4500);
+  assert.equal(phases[1].sampledAtMs, 4000);
+  assert.equal(phases[1].phaseElapsed, 0);
+  assert.equal(frames.at(-1).at, 5000);
+});
+
 test('a stalled main thread is caught up in one step with the skipped count', () => {
   const { clock, phases } = harness({ phases: box(4), ...time(0) });
   clock.advance(2000);

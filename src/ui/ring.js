@@ -32,9 +32,8 @@
  * custom-property transition), while smoothly transitioning the lightweight
  * labels and track border. With the option off it costs nothing at all.
  *
- * Seeking via a negative animation `delay` is what lets the session catch up
- * exactly after a pause or a spell in the background while keeping animations
- * aligned on the compositor's start timestamp.
+ * A negative delay seeks into the breath. All square layers share the
+ * session clock's sample time so a slow first paint cannot shift the cycle.
  */
 
 import { el } from '../dom.js';
@@ -53,7 +52,7 @@ const FADE = [0.35, 1];
  * the empty end darkens.
  */
 const ORB_FADE = [0.62, 1];
-/** The square guide's phase-change pulse: the dot swells, a ring bursts off it. */
+/** The dot peaks at the corner and settles over the next 600 ms. */
 const PULSE_MS = 600;
 
 /** Reduced motion holds the orb at a middling size and breathes with light. */
@@ -172,18 +171,10 @@ export function createRing({
 
   let running = [];
   let cycle = null;
-  // Kept apart from `running`: a phase seek cancels those, and must not cut a
-  // pulse short.
-  let pulses = [];
 
-  /**
-   * Start a compositor animation seeked to `seekMs` via a negative delay rather
-   * than mutating `currentTime` right after `animate()`. Keeping the animation
-   * in its pending-play state lets the compositor align every animation created
-   * in the same turn onto one start timestamp.
-   */
+  // A repeating pulse can be several iterations into its four-sided cycle.
   function play(list, node, keyframes, durationMs, seekMs, easing, iterations = 1) {
-    const clamped = Math.min(Math.max(seekMs, 0), durationMs);
+    const clamped = Math.min(Math.max(seekMs, 0), durationMs * iterations);
     const anim = node.animate(keyframes, {
       duration: durationMs,
       delay: clamped ? -clamped : 0,
@@ -205,11 +196,6 @@ export function createRing({
   function setPaused(paused) {
     if (paused) cycle = null;
     for (const anim of running) {
-      if (paused) anim.pause();
-      else anim.play();
-    }
-    for (const anim of pulses) {
-      if (anim.playState === 'finished') continue;
       if (paused) anim.pause();
       else anim.play();
     }
@@ -245,7 +231,7 @@ export function createRing({
      * `index` is the phase's place in the cycle, which the square guide needs
      * to know which side to travel.
      */
-    setPhase(kind, durationMs, seekMs, paused, index = 0, resync = false) {
+    setPhase(kind, durationMs, seekMs, paused, index = 0, { resync = false, sampledAtMs } = {}) {
       if (phased && root.dataset.phase !== kind) root.dataset.phase = kind;
 
       // Scale is the part of this that bothers people, so reduced motion holds
@@ -286,6 +272,21 @@ export function createRing({
       if (square) {
         const path = loopSquare ? SQUARE_PATH : SIDES[index % 4];
         play(next, tracerPos, { transform: path }, duration, seek, 'linear', iterations);
+
+        // One pulse per side, with the same origin and seek as the tracer.
+        // The first frame is the peak. Hold the resting state until the next
+        // corner so a delayed phase callback can never start a late pulse.
+        const settled = PULSE_MS / durationMs;
+        play(next, dot, [
+          { transform: 'scale(1.8)', offset: 0, easing: 'ease-out' },
+          { transform: 'scale(1)', offset: settled },
+          { transform: 'scale(1)', offset: 1 }
+        ], durationMs, seek, 'linear', iterations);
+        play(next, halo, [
+          { transform: 'scale(1)', opacity: 0.9, offset: 0, easing: 'ease-out' },
+          { transform: 'scale(3.2)', opacity: 0, offset: settled },
+          { transform: 'scale(3.2)', opacity: 0, offset: 1 }
+        ], durationMs, seek, 'linear', iterations);
       } else {
         play(next, arcRight, { transform: ARC_RIGHT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
         play(next, arcLeft, { transform: ARC_LEFT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
@@ -293,6 +294,8 @@ export function createRing({
 
       if (paused) {
         for (const anim of next) anim.pause();
+      } else if (square && sampledAtMs != null) {
+        for (const anim of next) anim.startTime = sampledAtMs;
       }
 
       // Cancel old animations only after their replacements are attached so
@@ -300,50 +303,13 @@ export function createRing({
       for (const anim of running) anim.cancel();
       running = next;
       cycle = loopSquare && !paused ? { durationMs, reduced } : null;
-      // A resume seeks the guide via setPhase. Finish any interrupted pulse
-      // without firing a fresh one or leaving the dot frozen mid-swell.
-      if (resync && !paused) {
-        for (const anim of pulses) {
-          if (anim.playState === 'paused') anim.play();
-        }
-      }
-    },
-
-    /**
-     * Mark a phase change on the square's dot: it swells and a ring bursts off
-     * it. One-shot transform/opacity animations, so the compositor owns them
-     * like everything else here. Does nothing without the square guide.
-     */
-    pulse() {
-      if (!square) return;
-      if (pulses.length) {
-        for (const anim of pulses) {
-          // play() rewinds a finished animation automatically. A late engine
-          // event can leave the previous pulse partway through instead.
-          if (anim.playState !== 'finished') anim.currentTime = 0;
-          anim.play();
-        }
-        return;
-      }
-      pulses = [
-        dot.animate(
-          { transform: ['scale(1)', 'scale(1.8)', 'scale(1)'], offset: [0, 0.3, 1] },
-          { duration: PULSE_MS, easing: 'ease-out' }
-        ),
-        halo.animate(
-          { transform: ['scale(1)', 'scale(3.2)'], opacity: [0.9, 0] },
-          { duration: PULSE_MS, easing: 'ease-out' }
-        )
-      ];
     },
 
     setPaused,
 
     destroy() {
       for (const anim of running) anim.cancel();
-      for (const anim of pulses) anim.cancel();
       running = [];
-      pulses = [];
       cycle = null;
     }
   };

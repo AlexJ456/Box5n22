@@ -202,9 +202,8 @@ export function createEngine(deps = {}) {
    * be counted a second time as skew. That is why `wallOffset` is re-based on
    * resume rather than fixed at the start.
    */
-  function elapsedSeconds() {
+  function elapsedSeconds(stamp = now()) {
     if (!s) return 0;
-    const stamp = now();
     const paused = s.running ? 0 : stamp - s.pausedAt;
     return (stamp - s.t0 + s.skew - s.pausedTotal - paused) / 1000;
   }
@@ -335,7 +334,8 @@ export function createEngine(deps = {}) {
 
     // Round fractional milliseconds up so real browser timers do not truncate
     // down and wake a fraction of a millisecond early in a double-fire spin.
-    const delayMs = Math.max(0, Math.ceil((next - elapsed) * 1000 - 1e-6));
+    // Include time spent in frame and phase listeners since the clock sample.
+    const delayMs = Math.max(0, Math.ceil((next - elapsedSeconds()) * 1000 - 1e-6));
     timer = setTimer(tick, delayMs);
   }
 
@@ -343,7 +343,10 @@ export function createEngine(deps = {}) {
     timer = 0;
     if (!s || !s.running) return;
 
-    const raw = elapsedSeconds();
+    // Web Animations uses the same time origin as performance.now(). Send
+    // the instant paired with phaseElapsed, even if a listener takes a while.
+    const sampledAtMs = now();
+    const raw = elapsedSeconds(sampledAtMs);
     const done = raw >= s.endTime;
 
     if (done) {
@@ -374,6 +377,7 @@ export function createEngine(deps = {}) {
       const skipped = Math.max(0, at.ordinal - s.ordinal - 1);
       s.ordinal = at.ordinal;
       emit('phase', {
+        sampledAtMs,
         index: at.index,
         phase: at.phase,
         phaseElapsed: at.phaseElapsed,
@@ -401,11 +405,13 @@ export function createEngine(deps = {}) {
     if (!s || !s.running) return;
     stopLoop();
 
-    const elapsed = elapsedSeconds();
+    const sampledAtMs = now();
+    const elapsed = elapsedSeconds(sampledAtMs);
     if (elapsed < s.endTime) {
       const at = positionAt(elapsed);
       s.ordinal = at.ordinal;
       emit('phase', {
+        sampledAtMs,
         index: at.index,
         phase: at.phase,
         phaseElapsed: at.phaseElapsed,
@@ -450,6 +456,7 @@ export function createEngine(deps = {}) {
     };
 
     emit('phase', {
+      sampledAtMs: s.t0,
       index: 0,
       phase: rungs[0].phases[0],
       phaseElapsed: 0,

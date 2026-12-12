@@ -1094,7 +1094,7 @@ input[type="range"]::-moz-range-thumb {
   will-change: transform;
 }
 
-/* The ring that bursts out of the dot at a phase change — see ring.pulse(). */
+/* The ring that bursts out of the dot at each corner. */
 .ring__tracer-pulse {
   position: absolute;
   top: 0;
