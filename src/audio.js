@@ -31,6 +31,7 @@ let impulse = null;
 let noise = null;
 let duckTimer = 0;
 let warmTimer = 0;
+let scheduledCue = null;
 
 /* -------------------------------------------------------------------------
    Ambient tuning
@@ -162,6 +163,7 @@ export function warmAmbient() {
 }
 
 export function setMode(next) {
+  if (next !== mode) cancelCue();
   mode = next;
   if (mode !== 'ambient') stopPad();
 }
@@ -174,11 +176,10 @@ export function getMode() {
    Chime
    ------------------------------------------------------------------------- */
 
-function phaseChime() {
+function phaseChime(t) {
   const c = context();
   const out = output();
   if (!c || !out) return;
-  const t = c.currentTime;
   const gain = c.createGain();
   gain.connect(out);
 
@@ -194,13 +195,13 @@ function phaseChime() {
   };
   osc.start(t);
   osc.stop(t + 0.3);
+  return [osc];
 }
 
-function completionBell() {
+function completionBell(t) {
   const c = context();
   const out = output();
   if (!c || !out) return;
-  const t = c.currentTime;
   const gain = c.createGain();
   gain.connect(out);
 
@@ -208,7 +209,7 @@ function completionBell() {
   gain.gain.exponentialRampToValueAtTime(0.45, t + 0.02);
   gain.gain.exponentialRampToValueAtTime(0.0001, t + 1.2);
 
-  [880, 1174.66].forEach((frequency, i) => {
+  return [880, 1174.66].map((frequency, i) => {
     const osc = c.createOscillator();
     osc.type = i === 0 ? 'sine' : 'triangle';
     osc.frequency.setValueAtTime(frequency, t);
@@ -220,6 +221,7 @@ function completionBell() {
     }
     osc.start(t);
     osc.stop(t + 1.2);
+    return osc;
   });
 }
 
@@ -482,14 +484,13 @@ const AMBIENT_BELL = {
   wait: 261.63   // C4 — lowest, lungs empty
 };
 
-function ambientBell(kind) {
+function ambientBell(kind, t) {
   const c = context();
   const out = output();
   if (!c || !out) return;
   const freq = AMBIENT_BELL[kind];
   if (!freq) return;
 
-  const t = c.currentTime;
   const gain = c.createGain();
   gain.gain.setValueAtTime(0.0001, t);
   gain.gain.exponentialRampToValueAtTime(0.12, t + 0.012);
@@ -505,6 +506,7 @@ function ambientBell(kind) {
   };
   osc.start(t);
   osc.stop(t + 0.55);
+  return [osc];
 }
 
 /** Samples per second in a scheduled curve. Plenty for a pad that glides. */
@@ -564,12 +566,14 @@ function settle(param, value, at, timeConstant) {
  * lands where it should. `cue` is true only for a boundary the session
  * actually crossed; it adds the swell.
  */
-export function phase(kind, durationSec, elapsedSec, cue) {
+export function phase(kind, durationSec, elapsedSec, cue, sampledAtMs) {
   if (mode !== 'ambient') return;
   if (!pad) startPad();
   if (!pad || !ctx) return;
 
   const at = ctx.currentTime;
+  // Pad creation can take time on the first breath or after a pause.
+  if (sampledAtMs != null) elapsedSec += Math.max(0, performance.now() - sampledAtMs) / 1000;
   const remaining = Math.max(0, durationSec - elapsedSec);
   const p0 = durationSec > 0 ? Math.min(1, Math.max(0, elapsedSec / durationSec)) : 1;
   const moving = (kind === 'in' || kind === 'out') && remaining > 0.05;
@@ -626,9 +630,46 @@ export function phase(kind, durationSec, elapsedSec, cue) {
    Public cues
    ------------------------------------------------------------------------- */
 
+function cueAt(kind, time) {
+  if (kind === null) return completionBell(time);
+  if (mode === 'chime') return phaseChime(time);
+  if (mode === 'ambient') return ambientBell(kind, time);
+}
+
+function cancelCue() {
+  if (!scheduledCue) return;
+  for (const source of scheduledCue.sources) source.stop();
+  scheduledCue = null;
+}
+
+// Schedule just the next boundary on the audio thread. Where supported,
+// getOutputTimestamp maps the engine clock to playback at the speakers.
+export function scheduleCue(kind, boundaryMs) {
+  cancelCue();
+  if (mode === 'off' || (mode === 'voice' && kind !== null)) return;
+  const c = context();
+  if (!c || c.state !== 'running') return;
+  const stamp = c.getOutputTimestamp?.();
+  // The last output timestamp can predate a suspension. Never add the
+  // paused interval back onto the time remaining until this boundary.
+  const deadline = c.currentTime + (boundaryMs - performance.now()) / 1000;
+  const target = stamp?.performanceTime > 0
+    ? stamp.contextTime + (boundaryMs - stamp.performanceTime) / 1000
+    : deadline;
+  const time = Math.max(c.currentTime, Math.min(target, deadline));
+  const sources = cueAt(kind, time);
+  if (sources) scheduledCue = { kind, sources };
+}
+
 export function phaseCue(kind) {
-  if (mode === 'chime') phaseChime();
-  else if (mode === 'ambient') ambientBell(kind);
+  // Let a scheduled tone finish. If audio was still unlocking when the
+  // phase started, play the cue directly at the boundary instead.
+  if (scheduledCue && scheduledCue.kind === kind) {
+    scheduledCue = null;
+    return;
+  }
+  cancelCue();
+  if (mode !== 'off' && ctx) cueAt(kind, ctx.currentTime);
 }
 
 export function completeCue() {
@@ -646,15 +687,17 @@ export function completeCue() {
       if (pad === target) stopPad();
     }, 400);
   }
-  completionBell();
+  phaseCue(null);
 }
 
 export function stop() {
+  cancelCue();
   stopPad();
 }
 
 /** Free the hardware when the app is backgrounded; resume on return. */
 export function suspend() {
+  cancelCue();
   clearRetiring(true);
   if (ctx && ctx.state === 'running') ctx.suspend().catch(() => {});
 }

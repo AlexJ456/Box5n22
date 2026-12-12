@@ -132,6 +132,10 @@ export function session(app, props) {
 
   off.push(engine.on('frame', onFrame));
   off.push(engine.on('phase', onPhase));
+  off.push(engine.on('pause', frame => {
+    onFrame(frame);
+    updateGuide(frame);
+  }));
   off.push(engine.on('end', onEnd));
 
   let lastHud = '';
@@ -156,9 +160,20 @@ export function session(app, props) {
     }
   }
 
+  function updateGuide({ index, phase, phaseElapsed, ordinal, sampledAtMs, resynced, skipped }) {
+    ring.setPhaseName(phase.name);
+    ring.setPhase(phase.kind, phase.duration * 1000, phaseElapsed * 1000, engine.paused, index, {
+      sampledAtMs,
+      opening: ordinal === 0,
+      resync: resynced || skipped > 0
+    });
+    dots.forEach((dot, i) => dot.classList.toggle('is-active', i === index));
+  }
+
   let completedNaturally = false;
 
-  function onPhase({ index, phase, phaseElapsed, sampledAtMs, isFinal, initial, skipped, resynced }) {
+  function onPhase(event) {
+    const { phase, phaseElapsed, isFinal, initial, skipped, resynced } = event;
     if (isFinal) {
       // The session is over on this instant. `phase` is the one that just
       // completed; leaving the ring showing it is more honest than flashing up
@@ -169,33 +184,27 @@ export function session(app, props) {
       return;
     }
 
-    ring.setPhaseName(phase.name);
-    // A looping square can coast through ordinary turns. On resume or a
-    // missed boundary, seek all its layers to the engine's position.
-    ring.setPhase(phase.kind, phase.duration * 1000, phaseElapsed * 1000, engine.paused, index, {
-      sampledAtMs,
-      resync: resynced || skipped > 0
-    });
-    dots.forEach((dot, i) => dot.classList.toggle('is-active', i === index));
+    updateGuide(event);
 
     // `initial` opens the session, `resynced` is it coming back from a pause or
     // the background, and `skipped` counts boundaries that went by unseen while
     // it was away. None has earned a cue — otherwise a couple of minutes in
     // another app come back as a burst of chimes.
     const crossed = !initial && !resynced && skipped === 0;
+    if (crossed) {
+      audio.phaseCue(phase.kind);
+      haptics.phase();
+    }
+    audio.scheduleCue(event.nextKind, event.boundaryMs);
 
     // The pad gets every phase event, cue or not: it has to be seeked exactly
     // like the ring. Only a crossed boundary earns the swell.
-    audio.phase(phase.kind, phase.duration, phaseElapsed, crossed);
+    audio.phase(phase.kind, phase.duration, phaseElapsed, crossed, event.sampledAtMs);
 
     // Voice speaks the first phase and the one you resume into as well — with
     // eyes closed, that is exactly when you want telling where you are — but
     // never the ones that went by unseen.
     if (settings.sound === 'voice' && skipped === 0 && !engine.paused) voice.say(phase.name);
-
-    if (!crossed) return;
-    audio.phaseCue(phase.kind);
-    haptics.phase();
   }
 
   function onEnd(summary) {
@@ -215,7 +224,6 @@ export function session(app, props) {
 
   function pauseSession() {
     engine.pause();
-    ring.setPaused(true);
     audio.stop();
     voice.stop();
     primaryBtn.replaceChildren(icon('play'), el('span', {}, 'Resume'));

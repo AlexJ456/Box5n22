@@ -93,6 +93,7 @@ function createStrictAudioContext() {
 
   let disconnectedCount = 0;
   let stoppedCount = 0;
+  const tones = [];
   let instance = null;
 
   class MockAudioContext {
@@ -138,8 +139,14 @@ function createStrictAudioContext() {
         detune: new StrictAudioParam(),
         onended: null,
         connect() {},
-        start() {},
-        stop() { stoppedCount += 1; }
+        start(when) {
+          this.startedAt = when;
+          tones.push(this);
+        },
+        stop(when) {
+          this.stoppedAt = when ?? instance.currentTime;
+          stoppedCount += 1;
+        }
       };
     }
     createBufferSource() {
@@ -155,11 +162,57 @@ function createStrictAudioContext() {
 
   return {
     MockAudioContext,
+    tones,
     get ctx() { return instance; },
     get disconnectedCount() { return disconnectedCount; },
     get stoppedCount() { return stoppedCount; }
   };
 }
+
+test('bells use the playback deadline and are cancelled or replaced on pause and resume', async t => {
+  const prevWindow = globalThis.window;
+  const mock = createStrictAudioContext();
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  globalThis.window = { AudioContext: mock.MockAudioContext };
+  try {
+    // Use a fresh module so the cached AudioContext belongs to this clock.
+    const audio = await import('../src/audio.js?cue-timing');
+    audio.setMode('chime');
+    audio.unlock();
+    mock.ctx.currentTime = 2.05;
+    mock.ctx.getOutputTimestamp = () => ({ contextTime: 2, performanceTime: 1000 });
+    audio.scheduleCue('hold', 5000);
+    assert.equal(mock.tones[0].startedAt, 6);
+    mock.ctx.currentTime = 4;
+    audio.stop();
+    assert.equal(mock.tones[0].stoppedAt, 4);
+
+    now = 8000;
+    mock.ctx.currentTime = 9;
+    audio.scheduleCue('hold', 10000);
+    assert.equal(mock.tones[1].startedAt, 11);
+    now = 10000;
+    mock.ctx.currentTime = 11.05;
+    audio.phaseCue('hold');
+    assert.equal(mock.tones.length, 2, 'no duplicate at the phase callback');
+
+    audio.setMode('ambient');
+    audio.scheduleCue('out', 14500);
+    assert.equal(mock.tones[2].startedAt, 15.5);
+    assert.equal(mock.tones[2].frequency.value, 392);
+    await audio.suspend();
+    assert.equal(mock.tones[2].stoppedAt, 11.05);
+
+    await mock.ctx.resume();
+    now = 12000; // The old output timestamp still includes the suspended interval.
+    audio.scheduleCue(null, 18000);
+    audio.completeCue();
+    assert.deepEqual(mock.tones.slice(3).map(tone => tone.startedAt), [17.05, 17.05]);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
 
 test('ambient phase transitions do not throw NotSupportedError when ctx.currentTime lags behind a curve', async () => {
   const prevWindow = globalThis.window;

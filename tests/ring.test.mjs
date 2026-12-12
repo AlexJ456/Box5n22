@@ -115,23 +115,23 @@ test('equal phases loop through all four corners without replacing animations', 
   });
 });
 
-test('the pulse peaks at the exact start of every side, independent of phase callbacks', () => {
+test('the original swell starts at the first completed inhale and repeats every side', () => {
   withMockDom(({ animations }) => {
     const ring = createRing({ square: true, equalPhases: true });
     for (const duration of [3000, 3500, 4000, 5000, 6000, 10000]) {
-      ring.setPhase('in', duration, 0, false, 0, { sampledAtMs: 100 });
+      ring.setPhase('in', duration, 0, false, 0, { sampledAtMs: 100, opening: true });
       const [tracer] = activeOf(animations, 'ring__tracer-pos');
       const [dot] = activeOf(animations, 'ring__tracer-dot');
       const [halo] = activeOf(animations, 'ring__tracer-pulse');
       for (const pulse of [dot, halo]) {
         assert.equal(pulse.startTime, tracer.startTime);
-        assert.equal(pulse.options.delay, tracer.options.delay);
+        assert.equal(pulse.options.delay, duration);
         assert.equal(pulse.options.duration * 4, tracer.options.duration);
         assert.equal(pulse.options.iterations, Infinity);
-        assert.equal(pulse.options.easing, 'linear');
-        assert.deepEqual(pulse.keyframes.map(frame => frame.offset), [0, 600 / duration, 1]);
+        assert.equal(pulse.keyframes.at(-2).offset, 600 / duration);
       }
-      assert.deepEqual(dot.keyframes.map(frame => frame.transform), ['scale(1.8)', 'scale(1)', 'scale(1)']);
+      assert.deepEqual(dot.keyframes.map(frame => frame.transform), ['scale(1)', 'scale(1.8)', 'scale(1)', 'scale(1)']);
+      assert.ok(Math.abs(dot.keyframes[1].offset * duration - 116.48) < 0.01);
       assert.deepEqual(halo.keyframes.map(frame => frame.opacity), [0.9, 0, 0]);
     }
     ring.destroy();
@@ -141,13 +141,14 @@ test('the pulse peaks at the exact start of every side, independent of phase cal
 test('square loop seeks on resume, changes speed on a ladder and respects reduced motion', () => {
   withMockDom(({ animations, mockDocument }) => {
     const ring = createRing({ square: true, equalPhases: true, showCountdown: false });
-    ring.setPhase('in', 3000, 0, false, 0);
-    ring.setPaused(true);
-    assert.ok(animations.every(anim => anim.paused));
-    ring.setPhase('in', 3000, 200, false, 0, { resync: true, sampledAtMs: 4500 });
+    ring.setPhase('in', 3000, 0, false, 0, { opening: true });
+    ring.setPhase('in', 3000, 200, true, 0, { opening: true });
+    const frozen = animations.filter(anim => !anim.cancelled);
+    assert.ok(frozen.every(anim => anim.paused && anim.currentTime === 0));
+    ring.setPhase('in', 3000, 200, false, 0, { resync: true, sampledAtMs: 4500, opening: true });
     const [pulse] = activeOf(animations, 'ring__tracer-pulse');
     assert.equal(pulse.paused, false);
-    assert.equal(pulse.options.delay, -200);
+    assert.equal(pulse.options.delay, 2800);
     assert.equal(pulse.startTime, 4500);
 
     // Catch up after skipping a phase without replaying the corner pulse.
@@ -155,21 +156,43 @@ test('square loop seeks on resume, changes speed on a ladder and respects reduce
     const resumed = animations.filter(anim => !anim.cancelled && anim.options.iterations === Infinity);
     assert.equal(resumed.length, 5);
     assert.ok(resumed.every(anim => anim.startTime === 10550));
-    assert.ok(resumed.every(anim => !anim.paused && anim.options.delay === -6250));
+    assert.ok(resumed.every(anim => !anim.paused && anim.options.iterationStart * anim.options.duration % 3000 === 250));
+    assert.equal(activeOf(animations, 'ring__tracer-pos')[0].options.iterationStart, 6250 / 12000);
 
     ring.setPhase('in', 3500, 10, false, 0);
     assert.ok(resumed.every(anim => anim.cancelled));
     const [tracer] = activeOf(animations, 'ring__tracer-pos');
     assert.equal(tracer.options.duration, 14000);
-    assert.equal(tracer.options.delay, -10);
+    assert.equal(tracer.options.iterationStart, 10 / 14000);
 
     mockDocument.documentElement.classList.add('reduce-motion');
     ring.setPhase('hold', 3500, 0, false, 1);
     const [orb] = activeOf(animations, 'ring__orb');
-    assert.equal(orb.options.delay, -3500);
+    assert.equal(orb.options.iterationStart, 0.25);
     assert.deepEqual(orb.keyframes.transform, Array(5).fill('scale(0.86)'));
     assert.deepEqual(orb.keyframes.opacity, [0.35, 1, 1, 0.35, 0.35]);
     assert.equal(activeOf(animations, 'ring__glow').length, 0);
+    ring.destroy();
+  });
+});
+
+test('pausing on any side pins every layer to the same phase position used on resume', () => {
+  withMockDom(({ animations }) => {
+    const ring = createRing({ square: true, equalPhases: true });
+    ring.setPhase('in', 4000, 0, false, 0, { opening: true });
+    for (const [index, kind] of ['in', 'hold', 'out', 'wait'].entries()) {
+      ring.setPhase(kind, 4000, 310, true, index);
+      const paused = animations.filter(anim => !anim.cancelled);
+      assert.equal(paused.length, 5);
+      assert.ok(paused.every(anim => anim.paused && anim.currentTime === 0));
+      const [tracer] = activeOf(animations, 'ring__tracer-pos');
+      assert.equal(tracer.options.iterationStart, (4000 * index + 310) / 16000);
+      assert.equal(activeOf(animations, 'ring__tracer-dot')[0].options.iterationStart, 310 / 4000);
+      ring.setPhase(kind, 4000, 310, false, index, { resync: true, sampledAtMs: 80000 });
+      const resumed = animations.filter(anim => !anim.cancelled);
+      assert.deepEqual(resumed.map(a => a.options), paused.map(a => a.options));
+      assert.ok(resumed.every(anim => anim.startTime === 80000));
+    }
     ring.destroy();
   });
 });

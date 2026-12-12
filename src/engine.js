@@ -268,6 +268,9 @@ export function createEngine(deps = {}) {
       phase,
       phaseElapsed,
       remaining: phase.duration - phaseElapsed,
+      nextKind: c.start + phaseStart + phase.duration >= s.endTime - EPS
+        ? null
+        : c.phases[(index + 1) % c.phases.length].kind,
       // Absolute across the whole session, so a stall of any length is caught up
       // in one step instead of being missed the way comparing with the last
       // index would miss it.
@@ -308,6 +311,19 @@ export function createEngine(deps = {}) {
   }
 
   /* -------------------------------------------------------------- scheduler */
+
+  // The guide, the next audio cue and a paused frame all use this same sample.
+  function phaseSample(at, sampledAtMs) {
+    return {
+      sampledAtMs,
+      index: at.index,
+      ordinal: at.ordinal,
+      phase: at.phase,
+      phaseElapsed: at.phaseElapsed,
+      nextKind: at.nextKind,
+      boundaryMs: sampledAtMs + at.remaining * 1000
+    };
+  }
 
   /**
    * Wake at the next instant something actually changes, and no sooner.
@@ -377,10 +393,7 @@ export function createEngine(deps = {}) {
       const skipped = Math.max(0, at.ordinal - s.ordinal - 1);
       s.ordinal = at.ordinal;
       emit('phase', {
-        sampledAtMs,
-        index: at.index,
-        phase: at.phase,
-        phaseElapsed: at.phaseElapsed,
+        ...phaseSample(at, sampledAtMs),
         isFinal: false,
         initial: false,
         // How many phases went by unseen. Non-zero means the app was throttled
@@ -411,10 +424,7 @@ export function createEngine(deps = {}) {
       const at = positionAt(elapsed);
       s.ordinal = at.ordinal;
       emit('phase', {
-        sampledAtMs,
-        index: at.index,
-        phase: at.phase,
-        phaseElapsed: at.phaseElapsed,
+        ...phaseSample(at, sampledAtMs),
         isFinal: false,
         initial: false,
         skipped: 0,
@@ -456,10 +466,7 @@ export function createEngine(deps = {}) {
     };
 
     emit('phase', {
-      sampledAtMs: s.t0,
-      index: 0,
-      phase: rungs[0].phases[0],
-      phaseElapsed: 0,
+      ...phaseSample(positionAt(0), s.t0),
       isFinal: false,
       initial: true,
       skipped: 0,
@@ -495,7 +502,8 @@ export function createEngine(deps = {}) {
     s.running = false;
     s.pausedAt = now();
     stopLoop();
-    emit('pause');
+    const at = positionAt(Math.min(elapsedSeconds(s.pausedAt), s.endTime - 1e-6));
+    emit('pause', { ...frameOf(at), ...phaseSample(at, s.pausedAt) });
   }
 
   function resume() {

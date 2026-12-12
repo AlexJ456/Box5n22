@@ -110,6 +110,32 @@ test('pause banks the time and resume re-seeks without a cue', () => {
   assert.equal(next.skipped, 0);
 });
 
+test('pause and resume share the exact position and shift the cue deadline by only the pause', () => {
+  const { clock, engine, phases } = harness({ phases: box(4), ...time(60) });
+  let paused;
+  engine.on('pause', frame => { paused = frame; });
+  clock.advance(39000);
+  clock.jump(1325); // A pending transition has not reached the UI yet.
+  engine.pause();
+  assert.equal(paused.phase.kind, 'out');
+  assert.equal(paused.ordinal, 10);
+  assert.equal(paused.countdown, 4);
+  assert.equal(paused.boundaryMs, 44000);
+  clock.advance(7456);
+  engine.resume();
+  const resumed = phases.at(-1);
+  assert.equal(resumed.ordinal, paused.ordinal);
+  assert.equal(resumed.phaseElapsed, paused.phaseElapsed);
+  assert.equal(resumed.boundaryMs, 51456);
+  assert.equal(resumed.nextKind, 'wait');
+  clock.advance(3675);
+  assert.equal(phases.at(-1).phase.kind, 'wait');
+  assert.equal(phases.at(-1).at, 51456);
+  clock.advance(12000);
+  assert.equal(phases.at(-1).nextKind, null);
+  assert.equal(phases.at(-1).boundaryMs, 67456);
+});
+
 test('a monotonic stall while running is folded in on foreground', () => {
   const { clock, engine, frames } = harness({ phases: box(4), ...time(0) });
   clock.advance(10000);

@@ -32,8 +32,8 @@
  * custom-property transition), while smoothly transitioning the lightweight
  * labels and track border. With the option off it costs nothing at all.
  *
- * A negative delay seeks into the breath. All square layers share the
- * session clock's sample time so a slow first paint cannot shift the cycle.
+ * All square layers share the session clock's sample time so a slow first
+ * paint cannot shift the cycle.
  */
 
 import { el } from '../dom.js';
@@ -52,8 +52,13 @@ const FADE = [0.35, 1];
  * the empty end darkens.
  */
 const ORB_FADE = [0.62, 1];
-/** The dot peaks at the corner and settles over the next 600 ms. */
+// The original 600 ms pulse uses ease-out across scale 1 → 1.8 → 1,
+// peaking at 30% of eased progress. Split that Bézier at y = 0.3 so
+// the rest of the side can stay idle without stretching the pulse.
 const PULSE_MS = 600;
+const PULSE_PEAK = 0.194132283;
+const PULSE_RISE = 'cubic-bezier(0, 0, 0.394239, 0.439853)';
+const PULSE_FALL = 'cubic-bezier(0.255791, 0.420799, 0.668144, 1)';
 
 /** Reduced motion holds the orb at a middling size and breathes with light. */
 const REDUCED_SCALE = 0.86;
@@ -172,12 +177,16 @@ export function createRing({
   let running = [];
   let cycle = null;
 
-  // A repeating pulse can be several iterations into its four-sided cycle.
   function play(list, node, keyframes, durationMs, seekMs, easing, iterations = 1) {
     const clamped = Math.min(Math.max(seekMs, 0), durationMs * iterations);
+    // On resume the document timeline can still be on the previous frame.
+    // Start the loop at the saved fraction so even its backwards fill shows
+    // the paused position until the first fresh frame arrives.
+    const looping = iterations === Infinity;
     const anim = node.animate(keyframes, {
       duration: durationMs,
-      delay: clamped ? -clamped : 0,
+      iterationStart: looping ? clamped / durationMs : 0,
+      delay: !looping && clamped ? -clamped : 0,
       easing,
       iterations,
       fill: 'both'
@@ -191,14 +200,6 @@ export function createRing({
     const anim = node.animate([frame, frame], { duration: 1, fill: 'both' });
     list.push(anim);
     return anim;
-  }
-
-  function setPaused(paused) {
-    if (paused) cycle = null;
-    for (const anim of running) {
-      if (paused) anim.pause();
-      else anim.play();
-    }
   }
 
   return {
@@ -231,7 +232,8 @@ export function createRing({
      * `index` is the phase's place in the cycle, which the square guide needs
      * to know which side to travel.
      */
-    setPhase(kind, durationMs, seekMs, paused, index = 0, { resync = false, sampledAtMs } = {}) {
+    setPhase(kind, durationMs, seekMs, paused, index = 0, timing = {}) {
+      const { resync, sampledAtMs, opening } = timing;
       if (phased && root.dataset.phase !== kind) root.dataset.phase = kind;
 
       // Scale is the part of this that bothers people, so reduced motion holds
@@ -273,27 +275,40 @@ export function createRing({
         const path = loopSquare ? SQUARE_PATH : SIDES[index % 4];
         play(next, tracerPos, { transform: path }, duration, seek, 'linear', iterations);
 
-        // One pulse per side, with the same origin and seek as the tracer.
-        // The first frame is the peak. Hold the resting state until the next
-        // corner so a delayed phase callback can never start a late pulse.
+        // Delay the first pulse until the first inhale ends. On later
+        // seeks, pick up exactly where the current side's pulse belongs.
+        const pulseTiming = {
+          duration: durationMs,
+          delay: opening ? durationMs - seekMs : 0,
+          iterationStart: opening ? 0 : seekMs / durationMs,
+          iterations: opening || loopSquare ? iterations : 1 - seekMs / durationMs,
+          fill: opening ? 'none' : 'both'
+        };
         const settled = PULSE_MS / durationMs;
-        play(next, dot, [
-          { transform: 'scale(1.8)', offset: 0, easing: 'ease-out' },
+        next.push(dot.animate([
+          { transform: 'scale(1)', offset: 0, easing: PULSE_RISE },
+          { transform: 'scale(1.8)', offset: settled * PULSE_PEAK, easing: PULSE_FALL },
           { transform: 'scale(1)', offset: settled },
           { transform: 'scale(1)', offset: 1 }
-        ], durationMs, seek, 'linear', iterations);
-        play(next, halo, [
+        ], pulseTiming));
+        next.push(halo.animate([
           { transform: 'scale(1)', opacity: 0.9, offset: 0, easing: 'ease-out' },
           { transform: 'scale(3.2)', opacity: 0, offset: settled },
           { transform: 'scale(3.2)', opacity: 0, offset: 1 }
-        ], durationMs, seek, 'linear', iterations);
+        ], pulseTiming));
       } else {
         play(next, arcRight, { transform: ARC_RIGHT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
         play(next, arcLeft, { transform: ARC_LEFT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
       }
 
       if (paused) {
-        for (const anim of next) anim.pause();
+        // A live compositor animation may be several iterations ahead of
+        // its last main-thread sample. Pin new effects at the engine's seek
+        // position before replacing the old ones.
+        for (const anim of next) {
+          anim.pause();
+          anim.currentTime = 0;
+        }
       } else if (square && sampledAtMs != null) {
         for (const anim of next) anim.startTime = sampledAtMs;
       }
@@ -304,8 +319,6 @@ export function createRing({
       running = next;
       cycle = loopSquare && !paused ? { durationMs, reduced } : null;
     },
-
-    setPaused,
 
     destroy() {
       for (const anim of running) anim.cancel();
