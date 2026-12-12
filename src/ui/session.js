@@ -55,6 +55,7 @@ export function session(app, props) {
   const ring = createRing({
     showCountdown: settings.countdown,
     square: settings.guide === 'square' && phases.length === 4,
+    equalPhases: phases.every(phase => phase.duration === phases[0].duration),
     phased: settings.phaseColours,
     initialPhase: phases[0] ? phases[0].kind : null
   });
@@ -169,10 +170,10 @@ export function session(app, props) {
     }
 
     ring.setPhaseName(phase.name);
-    // Seeked, not restarted — this is equally a phase starting, a resumed
-    // session picking back up, and a backgrounded one snapping to where the
-    // clock says it should be.
-    ring.setPhase(phase.kind, phase.duration * 1000, phaseElapsed * 1000, engine.paused, index);
+    // A looping square can coast through ordinary turns. On resume or a
+    // missed boundary, seek all its layers to the engine's position.
+    ring.setPhase(phase.kind, phase.duration * 1000, phaseElapsed * 1000,
+      engine.paused, index, resynced || skipped > 0);
     dots.forEach((dot, i) => dot.classList.toggle('is-active', i === index));
 
     // `initial` opens the session, `resynced` is it coming back from a pause or

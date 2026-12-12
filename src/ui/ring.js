@@ -8,13 +8,10 @@
  * empty for the two still phases. How full the lungs are is carried by light,
  * the orb and glow brightening toward the top of the breath.
  *
- * Everything that moves during a phase is a Web Animations API animation of
- * `transform` or `opacity` — the only properties Safari and Chrome animate on
- * the compositor — created at the phase boundary and seeked to the right
- * position. Between boundaries nothing here touches the DOM at all. That is
- * the whole design: iPhone Low Power Mode caps requestAnimationFrame at 30fps
- * and downclocks the CPU, so anything repainted on the main thread stutters
- * there, and anything the compositor owns does not.
+ * Animate transform and opacity so the compositor can keep moving even when
+ * the main thread is busy. For square guides with equal phase durations, a
+ * single timeline spans all four sides. The dot can turn a corner without
+ * waiting for a timer callback, particularly useful in iPhone Low Power Mode.
  *
  * Two things used to break that rule, and Low Power Mode made both visible:
  *
@@ -28,11 +25,6 @@
  *   per-phase crossfade between two pre-coloured layers, and then went away
  *   altogether: phase is no longer encoded as colour, so there is nothing left
  *   to repaint. The stylesheet names one colour and nothing here ever writes it.
- *
- * Dropping the colour also made `setPhase` a pure function of its arguments. It
- * used to alternate which of each pair of layers held the current colour, so
- * every mid-phase re-call — a resume, a return from the background — repainted
- * both gradients. Now re-calling it costs nothing but the animations it seeks.
  *
  * Colour came back once, as an opt-in (settings.phaseColours): `setPhase`
  * writes the phase kind to `data-phase` and the stylesheet switches `--c`
@@ -101,36 +93,39 @@ const ARC_LEFT = ['rotate(45deg)', 'rotate(45deg)', 'rotate(225deg)'];
  * with the boundary at the middle of each curve, which blurred it.)
  */
 
-/** Corner `i` is the one phase `i` starts from: bottom-left, top-left, top-right, bottom-right. */
-const CORNERS = [
-  [0, 100],
-  [0, 0],
-  [100, 0],
-  [100, 100]
+// The last frame closes the loop. Repeated fullness values keep the inner
+// square and glow still while the dot travels across the top and bottom.
+const SQUARE_PATH = [
+  'translate(0%, 100%)',
+  'translate(0%, 0%)',
+  'translate(100%, 0%)',
+  'translate(100%, 100%)',
+  'translate(0%, 100%)'
 ];
+const SQUARE_FULLNESS = [0, 1, 1, 0, 0];
+const SIDES = [0, 1, 2, 3].map(i => SQUARE_PATH.slice(i, i + 2));
 
-/** Transform keyframes for phase `i`'s side of the square. */
-function sidePath(i) {
-  const [x0, y0] = CORNERS[i % 4];
-  const [x1, y1] = CORNERS[(i + 1) % 4];
-  return [`translate(${x0}%, ${y0}%)`, `translate(${x1}%, ${y1}%)`];
+function breathFrames(fullness, scale, fade) {
+  return {
+    transform: fullness.map(level => `scale(${scale[level]})`),
+    opacity: fullness.map(level => fade[level])
+  };
 }
-
-/** Built once: the four sides never change, only how long each takes. */
-const SIDES = [0, 1, 2, 3].map(sidePath);
-
-const lerp = ([from, to], t) => from + (to - from) * t;
 
 /**
  * @param {object}  options
  * @param {boolean} options.showCountdown
  * @param {boolean} [options.square]  the square guide; only meaningful for a
  *   four-phase pattern, which the caller decides
+ * @param {boolean} [options.equalPhases]  all four sides take the same time
  * @param {boolean} [options.phased]  a colour per phase, from the stylesheet
  * @param {string}  [options.initialPhase]  initial phase kind so phased mode
  *   starts in its first colour without flashing on turn 1
  */
-export function createRing({ showCountdown, square = false, phased = false, initialPhase = null }) {
+export function createRing({
+  showCountdown, square = false, equalPhases = false, phased = false, initialPhase = null
+}) {
+  const loopSquare = square && equalPhases;
   const glow = el('div', { class: 'ring__glow' });
 
   const track = el('div', { class: 'ring__track' });
@@ -176,6 +171,7 @@ export function createRing({ showCountdown, square = false, phased = false, init
   let lastCount = '';
 
   let running = [];
+  let cycle = null;
   // Kept apart from `running`: a phase seek cancels those, and must not cut a
   // pulse short.
   let pulses = [];
@@ -186,12 +182,13 @@ export function createRing({ showCountdown, square = false, phased = false, init
    * in its pending-play state lets the compositor align every animation created
    * in the same turn onto one start timestamp.
    */
-  function play(list, node, keyframes, durationMs, seekMs, easing) {
+  function play(list, node, keyframes, durationMs, seekMs, easing, iterations = 1) {
     const clamped = Math.min(Math.max(seekMs, 0), durationMs);
     const anim = node.animate(keyframes, {
       duration: durationMs,
       delay: clamped ? -clamped : 0,
       easing,
+      iterations,
       fill: 'both'
     });
     list.push(anim);
@@ -206,11 +203,13 @@ export function createRing({ showCountdown, square = false, phased = false, init
   }
 
   function setPaused(paused) {
+    if (paused) cycle = null;
     for (const anim of running) {
       if (paused) anim.pause();
       else anim.play();
     }
     for (const anim of pulses) {
+      if (anim.playState === 'finished') continue;
       if (paused) anim.pause();
       else anim.play();
     }
@@ -237,66 +236,56 @@ export function createRing({ showCountdown, square = false, phased = false, init
     },
 
     /**
-     * Hand the whole phase to the compositor at once.
+     * Hand the whole phase or repeating square cycle to the compositor at once.
      *
      * `seekMs` is how far into the phase the session clock already is, so this
      * is equally the way a phase starts, the way a resumed session picks back
-     * up, and the way a backgrounded one snaps to where it should be. Calling
-     * it twice for the same phase is free and lands in the same place.
+     * up, and the way a backgrounded one snaps to where it should be.
      *
      * `index` is the phase's place in the cycle, which the square guide needs
      * to know which side to travel.
      */
-    setPhase(kind, durationMs, seekMs, paused, index = 0) {
+    setPhase(kind, durationMs, seekMs, paused, index = 0, resync = false) {
       if (phased && root.dataset.phase !== kind) root.dataset.phase = kind;
-
-      const [from, to] = FULLNESS[kind] || FULLNESS.wait;
-      const next = [];
-
-      /* ---------------------------------------------------------- breath */
 
       // Scale is the part of this that bothers people, so reduced motion holds
       // the orb still and lets the breath read as light alone. With no scale to
       // carry it, that branch needs the glow's deeper fade to say as much.
       const reduced = document.documentElement.classList.contains('reduce-motion');
+      // The engine still owns labels, cues and timing. Only rebuild the loop
+      // for a seek, a ladder step or a change in motion preference.
+      if (cycle && !resync && !paused && cycle.durationMs === durationMs && cycle.reduced === reduced) {
+        return;
+      }
+
+      const next = [];
       const scale = reduced ? [REDUCED_SCALE, REDUCED_SCALE] : ORB;
       const fade = reduced ? FADE : ORB_FADE;
       // The square guide traces each edge linearly from corner to corner; match
       // that pace on the inner box and glow so expansion/contraction completes
       // right as the dot reaches the corner instead of stalling in the last second.
       const breathEase = square ? 'linear' : BREATH_EASE;
+      const fullness = loopSquare ? SQUARE_FULLNESS : FULLNESS[kind] || FULLNESS.wait;
+      const duration = loopSquare ? 4 * durationMs : durationMs;
+      const seek = loopSquare ? index * durationMs + seekMs : seekMs;
+      const iterations = loopSquare ? Infinity : 1;
 
-      if (from === to) {
-        hold(next, orb, {
-          transform: `scale(${lerp(scale, from)})`,
-          opacity: lerp(fade, from)
-        });
-        if (!reduced) {
-          hold(next, glow, {
-            transform: `scale(${lerp(GLOW, from)})`,
-            opacity: lerp(FADE, from)
-          });
-        }
-      } else {
-        play(next, orb, {
-          transform: [`scale(${lerp(scale, from)})`, `scale(${lerp(scale, to)})`],
-          opacity: [lerp(fade, from), lerp(fade, to)]
-        }, durationMs, seekMs, breathEase);
-
-        // Left to the stylesheet under reduced motion: a glow that still swelled
-        // and faded every breath would be the pulse the setting asks us to drop.
-        if (!reduced) {
-          play(next, glow, {
-            transform: [`scale(${lerp(GLOW, from)})`, `scale(${lerp(GLOW, to)})`],
-            opacity: [lerp(FADE, from), lerp(FADE, to)]
-          }, durationMs, seekMs, breathEase);
+      function breathe(node, sizes, opacities) {
+        const [from, to] = fullness;
+        if (from === to) {
+          hold(next, node, { transform: `scale(${sizes[from]})`, opacity: opacities[from] });
+        } else {
+          play(next, node, breathFrames(fullness, sizes, opacities), duration, seek, breathEase, iterations);
         }
       }
+      breathe(orb, scale, fade);
+      if (!reduced) breathe(glow, GLOW, FADE);
 
       /* ------------------------------------------------------- arc / dot */
 
       if (square) {
-        play(next, tracerPos, { transform: SIDES[index % 4] }, durationMs, seekMs, 'linear');
+        const path = loopSquare ? SQUARE_PATH : SIDES[index % 4];
+        play(next, tracerPos, { transform: path }, duration, seek, 'linear', iterations);
       } else {
         play(next, arcRight, { transform: ARC_RIGHT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
         play(next, arcLeft, { transform: ARC_LEFT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
@@ -310,6 +299,14 @@ export function createRing({ showCountdown, square = false, phased = false, init
       // elements never briefly revert to their CSS rest state between phases.
       for (const anim of running) anim.cancel();
       running = next;
+      cycle = loopSquare && !paused ? { durationMs, reduced } : null;
+      // A resume seeks the guide via setPhase. Finish any interrupted pulse
+      // without firing a fresh one or leaving the dot frozen mid-swell.
+      if (resync && !paused) {
+        for (const anim of pulses) {
+          if (anim.playState === 'paused') anim.play();
+        }
+      }
     },
 
     /**
@@ -319,7 +316,16 @@ export function createRing({ showCountdown, square = false, phased = false, init
      */
     pulse() {
       if (!square) return;
-      const next = [
+      if (pulses.length) {
+        for (const anim of pulses) {
+          // play() rewinds a finished animation automatically. A late engine
+          // event can leave the previous pulse partway through instead.
+          if (anim.playState !== 'finished') anim.currentTime = 0;
+          anim.play();
+        }
+        return;
+      }
+      pulses = [
         dot.animate(
           { transform: ['scale(1)', 'scale(1.8)', 'scale(1)'], offset: [0, 0.3, 1] },
           { duration: PULSE_MS, easing: 'ease-out' }
@@ -329,8 +335,6 @@ export function createRing({ showCountdown, square = false, phased = false, init
           { duration: PULSE_MS, easing: 'ease-out' }
         )
       ];
-      for (const anim of pulses) anim.cancel();
-      pulses = next;
     },
 
     setPaused,
@@ -340,6 +344,7 @@ export function createRing({ showCountdown, square = false, phased = false, init
       for (const anim of pulses) anim.cancel();
       running = [];
       pulses = [];
+      cycle = null;
     }
   };
 }

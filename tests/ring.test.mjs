@@ -41,8 +41,10 @@ function createMockDom() {
         options,
         paused: false,
         cancelled: false,
+        plays: 0,
+        get playState() { return this.paused ? 'paused' : 'running'; },
         pause() { this.paused = true; },
-        play() { this.paused = false; },
+        play() { this.paused = false; this.plays++; },
         cancel() { this.cancelled = true; }
       };
       this.animations.push(anim);
@@ -80,6 +82,80 @@ function withMockDom(fn) {
 
 const activeOf = (animations, className) =>
   animations.filter((a) => !a.cancelled && a.className === className);
+
+test('equal phases loop through all four corners without replacing animations', () => {
+  withMockDom(({ animations }) => {
+    const ring = createRing({ square: true, equalPhases: true, phased: true, showCountdown: true });
+    ring.setPhase('in', 4000, 0, false, 0);
+    ring.pulse();
+    const [orb] = activeOf(animations, 'ring__orb');
+    const [glow] = activeOf(animations, 'ring__glow');
+    const [tracer] = activeOf(animations, 'ring__tracer-pos');
+    for (const anim of [orb, glow, tracer]) {
+      assert.equal(anim.options.duration, 16000);
+      assert.equal(anim.options.iterations, Infinity);
+      assert.equal(anim.options.easing, 'linear');
+    }
+    assert.deepEqual(tracer.keyframes.transform, [
+      'translate(0%, 100%)', 'translate(0%, 0%)', 'translate(100%, 0%)',
+      'translate(100%, 100%)', 'translate(0%, 100%)'
+    ]);
+    assert.deepEqual(orb.keyframes.transform, [
+      'scale(0.46)', 'scale(1)', 'scale(1)', 'scale(0.46)', 'scale(0.46)'
+    ]);
+    assert.deepEqual(orb.keyframes.opacity, [0.62, 1, 1, 0.62, 0.62]);
+    assert.deepEqual(glow.keyframes.opacity, [0.35, 1, 1, 0.35, 0.35]);
+
+    for (const [index, kind] of [[1, 'hold'], [2, 'out'], [3, 'wait'], [0, 'in']]) {
+      ring.setPhase(kind, 4000, 12, false, index);
+      ring.pulse();
+      assert.equal(ring.el.dataset.phase, kind);
+    }
+    assert.equal(animations.length, 5);
+    assert.ok(animations.every(anim => !anim.cancelled));
+    for (const target of ['ring__tracer-dot', 'ring__tracer-pulse']) {
+      assert.equal(activeOf(animations, target)[0].plays, 4);
+    }
+    ring.destroy();
+    assert.ok(animations.every(anim => anim.cancelled));
+  });
+});
+
+test('square loop seeks on resume, changes speed on a ladder and respects reduced motion', () => {
+  withMockDom(({ animations, mockDocument }) => {
+    const ring = createRing({ square: true, equalPhases: true, showCountdown: false });
+    ring.setPhase('in', 3000, 0, false, 0);
+    ring.pulse();
+    ring.setPaused(true);
+    assert.ok(animations.every(anim => anim.paused));
+    ring.setPhase('in', 3000, 200, false, 0, true);
+    const [pulse] = activeOf(animations, 'ring__tracer-pulse');
+    assert.equal(pulse.paused, false);
+    assert.equal(pulse.plays, 1);
+
+    // Catch up after skipping a phase without replaying the corner pulse.
+    ring.setPhase('out', 3000, 250, false, 2, true);
+    assert.equal(pulse.plays, 1);
+    const resumed = animations.filter(anim => !anim.cancelled && anim.options.iterations === Infinity);
+    assert.equal(resumed.length, 3);
+    assert.ok(resumed.every(anim => !anim.paused && anim.options.delay === -6250));
+
+    ring.setPhase('in', 3500, 10, false, 0);
+    assert.ok(resumed.every(anim => anim.cancelled));
+    const [tracer] = activeOf(animations, 'ring__tracer-pos');
+    assert.equal(tracer.options.duration, 14000);
+    assert.equal(tracer.options.delay, -10);
+
+    mockDocument.documentElement.classList.add('reduce-motion');
+    ring.setPhase('hold', 3500, 0, false, 1);
+    const [orb] = activeOf(animations, 'ring__orb');
+    assert.equal(orb.options.delay, -3500);
+    assert.deepEqual(orb.keyframes.transform, Array(5).fill('scale(0.86)'));
+    assert.deepEqual(orb.keyframes.opacity, [0.35, 1, 1, 0.35, 0.35]);
+    assert.equal(activeOf(animations, 'ring__glow').length, 0);
+    ring.destroy();
+  });
+});
 
 test('square guide syncs inner box, glow, and tracer dot with linear easing on inhale and exhale', () => {
   withMockDom(({ animations }) => {
