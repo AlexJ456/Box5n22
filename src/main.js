@@ -88,6 +88,7 @@ window.addEventListener('orientationchange', scheduleSync);
 
 function setBrightness(value) {
   appEl.style.setProperty('--lum', String(value));
+  appEl.classList.toggle('is-bright', value >= 1);
 }
 
 /** The palette lives in styles.css under `html[data-theme]`. */
@@ -134,7 +135,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     audio.suspend();
   } else {
-    if (engine.active && !engine.paused) audio.resume();
+    if (engine.active && !engine.paused && settings.sound !== 'off') audio.resume();
   }
 });
 

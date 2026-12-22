@@ -8,13 +8,14 @@
  * install this one, and drop every old cache on activate.
  *
  * Strategy:
- *   navigations     network-first, falling back to the cached shell
+ *   navigations     cache-first from the versioned shell (atomic updates via VERSION),
+ *                   falling back to the network if uncached
  *   precached shell pure cache-first (updates roll over atomically via VERSION)
  *   other assets    cache-first, revalidated in the background via waitUntil
  *   cross-origin    left alone
  */
 
-const VERSION = 'v1.16.7';
+const VERSION = 'v1.16.8';
 const CACHE = `breathe-${VERSION}`;
 
 const SHELL = [
@@ -45,9 +46,20 @@ const SHELL = [
 
 const SHELL_URLS = new Set(SHELL.map((path) => new URL(path, self.location.href).href));
 
+let cachePromise = null;
+function openCache() {
+  if (!cachePromise) {
+    cachePromise = caches.open(CACHE).catch((err) => {
+      cachePromise = null;
+      throw err;
+    });
+  }
+  return cachePromise;
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) =>
+    openCache().then((cache) =>
       // Individually, so one bad entry cannot fail the whole install.
       Promise.all(
         SHELL.map((url) =>
@@ -87,11 +99,15 @@ self.addEventListener('fetch', (event) => {
 });
 
 /**
- * Network first so a new build is picked up as soon as there is a connection,
- * with the cached shell as the offline answer.
+ * Cache-first from the versioned shell so installed launches are instant even
+ * on slow or flaky networks and index.html stays in lockstep with cached JS/CSS.
+ * Updates arrive atomically via registration.update() and a bumped VERSION.
  */
 async function navigateStrategy(event, request) {
-  const cache = await caches.open(CACHE);
+  const cache = await openCache();
+  const cached = (await cache.match('./index.html')) || (await cache.match('./'));
+  if (cached) return cached;
+
   try {
     const response = await fetch(request);
     if (response && response.ok) {
@@ -99,8 +115,7 @@ async function navigateStrategy(event, request) {
     }
     return response;
   } catch (e) {
-    const cached = (await cache.match('./index.html')) || (await cache.match('./'));
-    return cached || offlineResponse();
+    return offlineResponse();
   }
 }
 
@@ -111,7 +126,7 @@ async function navigateStrategy(event, request) {
  * falls back to the network and refreshes under event.waitUntil().
  */
 async function assetStrategy(event, request) {
-  const cache = await caches.open(CACHE);
+  const cache = await openCache();
   const cached = await cache.match(request);
 
   if (cached) {

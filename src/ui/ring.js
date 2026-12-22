@@ -36,7 +36,7 @@
  * paint cannot shift the cycle.
  */
 
-import { el } from '../dom.js';
+import { el, setText } from '../dom.js';
 
 /* Scale and fade limits. */
 const ORB = [0.46, 1];
@@ -76,12 +76,13 @@ const BREATH_EASE = 'cubic-bezier(0.37, 0, 0.63, 1)';
  * coloured, which is the 180° from 45° before twelve o'clock round to 45° past
  * six. Rotated by 45° it fills the right half exactly; rotated 180° further
  * back it sits wholly in the left half, where the right clip cannot see it.
- * The right half sweeps during the first half of the phase and then holds; the
- * left half waits and then sweeps. Linear, because the arc reports time.
+ * The right half sweeps during the first half of the phase and then rests
+ * statically; the left half rests until the midpoint and then sweeps. Splitting
+ * them avoids animating a stationary 900x900 layer for the idle half of each
+ * phase. Linear, because the arc reports time.
  */
-const ARC_OFFSETS = [0, 0.5, 1];
-const ARC_RIGHT = ['rotate(-135deg)', 'rotate(45deg)', 'rotate(45deg)'];
-const ARC_LEFT = ['rotate(45deg)', 'rotate(45deg)', 'rotate(225deg)'];
+const ARC_RIGHT = ['rotate(-135deg)', 'rotate(45deg)'];
+const ARC_LEFT = ['rotate(45deg)', 'rotate(225deg)'];
 
 /**
  * The square guide: a dot travelling one side of a square per phase,
@@ -177,6 +178,11 @@ export function createRing({
   let running = [];
   let cycle = null;
 
+  function clearInline(node) {
+    if (node.style.transform) node.style.transform = '';
+    if (node.style.opacity) node.style.opacity = '';
+  }
+
   function play(list, node, keyframes, durationMs, seekMs, easing, iterations = 1) {
     const clamped = Math.min(Math.max(seekMs, 0), durationMs * iterations);
     // On resume the document timeline can still be on the previous frame.
@@ -191,15 +197,15 @@ export function createRing({
       iterations,
       fill: 'both'
     });
+    clearInline(node);
     list.push(anim);
     return anim;
   }
 
-  /** Hold a static phase (hold / wait) at a fixed transform & opacity without ticking. */
-  function hold(list, node, frame) {
-    const anim = node.animate([frame, frame], { duration: 1, fill: 'both' });
-    list.push(anim);
-    return anim;
+  /** Hold a static phase (hold / wait) via inline styles without creating a dead WAAPI animation. */
+  function hold(node, frame) {
+    node.style.transform = frame.transform;
+    if (frame.opacity !== undefined) node.style.opacity = String(frame.opacity);
   }
 
   return {
@@ -208,13 +214,13 @@ export function createRing({
     setPhaseName(name) {
       if (name === lastPhase) return;
       lastPhase = name;
-      phaseText.textContent = name;
+      setText(phaseText, name);
     },
 
     setCountdown(text) {
       if (countText.hidden || text === lastCount) return;
       lastCount = text;
-      countText.textContent = text;
+      setText(countText, text);
     },
 
     showCountdown(show) {
@@ -261,13 +267,14 @@ export function createRing({
       function breathe(node, sizes, opacities) {
         const [from, to] = fullness;
         if (from === to) {
-          hold(next, node, { transform: `scale(${sizes[from]})`, opacity: opacities[from] });
+          hold(node, { transform: `scale(${sizes[from]})`, opacity: opacities[from] });
         } else {
           play(next, node, breathFrames(fullness, sizes, opacities), duration, seek, breathEase, iterations);
         }
       }
       breathe(orb, scale, fade);
       if (!reduced) breathe(glow, GLOW, FADE);
+      else clearInline(glow);
 
       /* ------------------------------------------------------- arc / dot */
 
@@ -297,8 +304,22 @@ export function createRing({
           { transform: 'scale(3.2)', opacity: 0, offset: 1 }
         ], pulseTiming));
       } else {
-        play(next, arcRight, { transform: ARC_RIGHT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
-        play(next, arcLeft, { transform: ARC_LEFT, offset: ARC_OFFSETS }, durationMs, seekMs, 'linear');
+        const half = durationMs / 2;
+        const clampedSeek = Math.min(Math.max(seekMs, 0), durationMs);
+        if (clampedSeek >= half) {
+          hold(arcRight, { transform: ARC_RIGHT[1] });
+        } else {
+          play(next, arcRight, { transform: ARC_RIGHT }, half, clampedSeek, 'linear');
+        }
+        const leftAnim = arcLeft.animate({ transform: ARC_LEFT }, {
+          duration: half,
+          delay: half - clampedSeek,
+          easing: 'linear',
+          iterations: 1,
+          fill: 'both'
+        });
+        clearInline(arcLeft);
+        next.push(leftAnim);
       }
 
       if (paused) {
@@ -324,6 +345,10 @@ export function createRing({
       for (const anim of running) anim.cancel();
       running = [];
       cycle = null;
+      clearInline(orb);
+      clearInline(glow);
+      clearInline(arcRight);
+      clearInline(arcLeft);
     }
   };
 }
