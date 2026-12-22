@@ -449,7 +449,6 @@ export function home(app) {
   }
 
   function openSoundSheet() {
-    audio.unlock();
     openSheet({
       title: 'Sound',
       value: settings.sound,
@@ -468,6 +467,7 @@ export function home(app) {
         if (!value) return;
         settings.sound = value;
         audio.setMode(value);
+        if (value !== 'off') audio.unlock();
         // Picking it is a tap, which is when iOS lets speech be unlocked.
         if (value === 'voice') voice.prime();
         commit();
@@ -547,8 +547,9 @@ export function home(app) {
 
   function start() {
     // Creating the AudioContext inside the tap is what keeps Safari happy, and
-    // the same goes for the first spoken word.
-    audio.unlock();
+    // the same goes for the first spoken word. Skip when muted so the OS audio
+    // hardware thread stays asleep.
+    if (settings.sound !== 'off') audio.unlock();
     if (settings.sound === 'voice') voice.prime();
     const exercise = getExercise(settings.exercise);
     app.go('session', {

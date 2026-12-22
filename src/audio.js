@@ -27,11 +27,12 @@ let master = null;
 let mode = 'off';
 let pad = null;
 let retiring = [];
-let impulse = null;
 let noise = null;
 let duckTimer = 0;
 let warmTimer = 0;
+let idleTimer = 0;
 let scheduledCue = null;
+let scratchEnvelope = null;
 
 /* -------------------------------------------------------------------------
    Ambient tuning
@@ -93,10 +94,17 @@ const AMBIENT = {
   swellSettle: 0.22,
   swellSeconds: 0.45,
 
-  // Procedural room. Length in seconds, and how much of the pad is sent to it.
-  reverbSeconds: 2.8,
-  reverbDecay: 3.2,
-  reverbSend: 0.42,
+  // Lightweight stereo room: four mutually-prime damped feedback delay lines
+  // (T60 ~2.3s) replacing a continuous 2.8s stereo FFT ConvolverNode for a
+  // fraction of the audio-thread CPU and zero impulse-generation startup cost.
+  reverbSend: 0.22,
+  reverbDampHz: 2200,
+  reverbLines: [
+    { delay: 0.059, feedback: 0.84, pan: -0.75 },
+    { delay: 0.083, feedback: 0.78, pan: 0.75 },
+    { delay: 0.113, feedback: 0.71, pan: -0.35 },
+    { delay: 0.149, feedback: 0.64, pan: 0.35 }
+  ],
 
   fadeIn: 2.5,
   fadeOut: 2.0,
@@ -109,15 +117,46 @@ const MASTER_LEVEL = 1;
    Context
    ------------------------------------------------------------------------- */
 
+function cancelIdleSuspend() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = 0;
+  }
+}
+
+function scheduleIdleSuspend(delayMs) {
+  cancelIdleSuspend();
+  if (!ctx) return;
+  if (delayMs <= 0) {
+    if (ctx.state === 'running' && !pad && retiring.length === 0 && !scheduledCue) {
+      ctx.suspend().catch(() => {});
+    }
+    return;
+  }
+  idleTimer = setTimeout(() => {
+    idleTimer = 0;
+    if (!pad && retiring.length === 0 && !scheduledCue && ctx && ctx.state === 'running') {
+      ctx.suspend().catch(() => {});
+    }
+  }, delayMs);
+  if (idleTimer && typeof idleTimer.unref === 'function') idleTimer.unref();
+}
+
 function context() {
   if (!ctx) {
     const Ctor = window.AudioContext || window.webkitAudioContext;
     if (!Ctor) return null;
     try {
-      ctx = new Ctor();
+      // 'playback' lets iOS CoreAudio, Windows WASAPI, and Ubuntu PipeWire use
+      // larger power-saving audio buffers instead of waking every ~10ms.
+      ctx = new Ctor({ latencyHint: 'playback' });
     } catch (e) {
-      console.warn('Audio unavailable', e);
-      return null;
+      try {
+        ctx = new Ctor();
+      } catch (err) {
+        console.warn('Audio unavailable', err);
+        return null;
+      }
     }
   }
   return ctx;
@@ -140,24 +179,37 @@ function output() {
 
 /** Call from a user gesture handler before anything else needs to make noise. */
 export function unlock() {
+  if (mode === 'off') return;
+  cancelIdleSuspend();
   const c = context();
-  if (c && c.state === 'suspended') c.resume().catch(() => {});
+  if (!c) return;
+  if (c.state === 'suspended') {
+    const p = c.resume();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        // Voice mode only needs Web Audio for the final completion bell;
+        // once iOS unlock completes, let the audio hardware thread sleep.
+        if (mode === 'voice' && !pad && !scheduledCue) scheduleIdleSuspend(50);
+      }).catch(() => {});
+    }
+  } else if (mode === 'voice' && !pad && !scheduledCue) {
+    scheduleIdleSuspend(50);
+  }
 }
 
 /**
- * Pre-build the procedural reverb impulse and white-noise buffer off the tap /
- * phase-1 critical path (e.g. during the lead-in) so turn 1 does not stall.
+ * Pre-build the white-noise buffer off the tap / phase-1 critical path
+ * (e.g. during the lead-in) so turn 1 does not stall.
  */
 export function warmAmbient() {
   if (mode !== 'ambient') return;
   const c = context();
   if (!c) return;
-  if (impulse && impulse.sampleRate === c.sampleRate && noise && noise.sampleRate === c.sampleRate) return;
+  if (noise && noise.sampleRate === c.sampleRate) return;
   if (warmTimer) return;
   warmTimer = setTimeout(() => {
     warmTimer = 0;
     if (mode !== 'ambient' || !ctx) return;
-    impulseResponse(ctx);
     noiseBuffer(ctx);
   }, 0);
 }
@@ -166,6 +218,7 @@ export function setMode(next) {
   if (next !== mode) cancelCue();
   mode = next;
   if (mode !== 'ambient') stopPad();
+  if (mode === 'off' && !pad && retiring.length === 0) scheduleIdleSuspend(0);
 }
 
 export function getMode() {
@@ -229,27 +282,6 @@ function completionBell(t) {
    Ambient pad
    ------------------------------------------------------------------------- */
 
-/**
- * A room, made out of noise. Exponentially decaying white noise convolved with
- * the pad is what separates "an instrument" from "a signal generator", and it
- * costs nothing to ship because we generate it here rather than loading a file.
- * Built once on first use and reused for the life of the page.
- */
-function impulseResponse(c) {
-  if (impulse && impulse.sampleRate === c.sampleRate) return impulse;
-  const length = Math.floor(c.sampleRate * AMBIENT.reverbSeconds);
-  const buffer = c.createBuffer(2, length, c.sampleRate);
-  const left = buffer.getChannelData(0);
-  const right = buffer.getChannelData(1);
-  for (let i = 0; i < length; i += 1) {
-    const decay = Math.pow(1 - i / length, AMBIENT.reverbDecay);
-    left[i] = (Math.random() * 2 - 1) * decay;
-    right[i] = (Math.random() * 2 - 1) * decay;
-  }
-  impulse = buffer;
-  return impulse;
-}
-
 /** White noise to loop for the air layer. Two seconds is past hearing the seam. */
 function noiseBuffer(c) {
   if (noise && noise.sampleRate === c.sampleRate) return noise;
@@ -285,17 +317,72 @@ export function envelopeAt(kind, p) {
 /** `count` samples of the envelope from `p0` to 1, for setValueCurveAtTime. */
 export function sampleEnvelope(kind, p0, count) {
   const out = new Float32Array(count);
+  fillEnvelope(out, kind, p0, count);
+  return out;
+}
+
+function fillEnvelope(target, kind, p0, count) {
   for (let i = 0; i < count; i += 1) {
     const t = count === 1 ? 1 : i / (count - 1);
-    out[i] = envelopeAt(kind, p0 + (1 - p0) * t);
+    target[i] = envelopeAt(kind, p0 + (1 - p0) * t);
   }
-  return out;
+}
+
+/**
+ * Lightweight stereo feedback-delay room: four mutually-prime delay lines with
+ * gentle lowpass damping inside each feedback loop. Gives the pad warm space
+ * at a fraction of a 2.8s stereo FFT ConvolverNode's CPU cost.
+ */
+function createRoomReverb(c, env, out, stereo, t) {
+  if (typeof c.createDelay !== 'function') return { send: null, nodes: [], feedbacks: [] };
+
+  const send = c.createGain();
+  send.gain.setValueAtTime(AMBIENT.reverbSend, t);
+  env.connect(send);
+
+  const nodes = [send];
+  const feedbacks = [];
+
+  for (const line of AMBIENT.reverbLines) {
+    const delay = c.createDelay(0.5);
+    delay.delayTime.setValueAtTime(line.delay, t);
+
+    const damp = c.createBiquadFilter();
+    damp.type = 'lowpass';
+    damp.frequency.setValueAtTime(AMBIENT.reverbDampHz, t);
+    damp.Q.setValueAtTime(0.5, t);
+
+    const fb = c.createGain();
+    fb.gain.setValueAtTime(line.feedback, t);
+
+    send.connect(delay);
+    delay.connect(damp);
+    damp.connect(fb);
+    fb.connect(delay);
+
+    if (stereo) {
+      const panner = c.createStereoPanner();
+      panner.pan.setValueAtTime(line.pan, t);
+      damp.connect(panner);
+      panner.connect(out);
+      nodes.push(panner);
+    } else {
+      damp.connect(out);
+    }
+
+    nodes.push(delay, damp, fb);
+    feedbacks.push(fb);
+  }
+
+  return { send, nodes, feedbacks };
 }
 
 function startPad() {
   const c = context();
   const out = output();
   if (!c || !out || pad) return;
+
+  cancelIdleSuspend();
 
   if (duckTimer) {
     clearTimeout(duckTimer);
@@ -309,7 +396,7 @@ function startPad() {
   const stereo = typeof c.createStereoPanner === 'function';
   const t = c.currentTime;
 
-  // Pad bus: voices -> filter -> level -> envelope -> (dry + reverb) -> master.
+  // Pad bus: voices -> filter -> level -> envelope -> (dry + room) -> master.
   const level = c.createGain();
   level.gain.setValueAtTime(AMBIENT.levelFloor, t);
 
@@ -327,17 +414,7 @@ function startPad() {
   level.connect(env);
   env.connect(out);
 
-  let send = null;
-  let convolver = null;
-  if (typeof c.createConvolver === 'function') {
-    send = c.createGain();
-    send.gain.setValueAtTime(AMBIENT.reverbSend, t);
-    convolver = c.createConvolver();
-    convolver.buffer = impulseResponse(c);
-    env.connect(send);
-    send.connect(convolver);
-    convolver.connect(out);
-  }
+  const room = createRoomReverb(c, env, out, stereo, t);
 
   // The shimmer rides into the level AudioParam. Web Audio sums a param's
   // scheduled value with whatever is connected to it, so this layers on top of
@@ -390,11 +467,33 @@ function startPad() {
   airGain.connect(env);
   air.start();
 
-  pad = { level, filter, env, send, convolver, voices, air, airGain, airFilter, lfo, lfoDepth, retireTimer: 0 };
+  pad = {
+    level,
+    filter,
+    env,
+    send: room.send,
+    reverbNodes: room.nodes,
+    reverbFeedbacks: room.feedbacks,
+    voices,
+    air,
+    airGain,
+    airFilter,
+    lfo,
+    lfoDepth,
+    retireTimer: 0
+  };
 }
 
 function disconnectGraph(graph) {
-  const nodes = [graph.env, graph.send, graph.convolver, graph.lfoDepth, graph.level, graph.filter, graph.airGain];
+  const nodes = [
+    graph.env,
+    ...(graph.reverbNodes || []),
+    graph.lfoDepth,
+    graph.level,
+    graph.filter,
+    graph.airGain,
+    graph.airFilter
+  ];
   for (const node of nodes) {
     if (!node || typeof node.disconnect !== 'function') continue;
     try { node.disconnect(); } catch (e) { /* already disconnected */ }
@@ -429,6 +528,7 @@ function stopPad() {
     graph.retireTimer = 0;
     retiring = retiring.filter((g) => g !== graph);
     disconnectGraph(graph);
+    if (!pad && retiring.length === 0 && !scheduledCue) scheduleIdleSuspend(50);
   }, (AMBIENT.fadeOut + 0.4) * 1000);
 
   silence(graph, t, AMBIENT.fadeOut / 3, dead);
@@ -460,6 +560,12 @@ function silence(graph, at, timeConstant, dead) {
     graph.env.gain.setTargetAtTime(0.0001, at + 0.001, timeConstant);
     clearParam(graph.lfoDepth.gain, at);
     graph.lfoDepth.gain.setTargetAtTime(0, at + 0.001, 0.2);
+    if (graph.reverbFeedbacks) {
+      for (const fb of graph.reverbFeedbacks) {
+        clearParam(fb.gain, at);
+        fb.gain.setTargetAtTime(0, at + 0.001, timeConstant);
+      }
+    }
     graph.voices.forEach(({ osc }) => osc.stop(dead));
     graph.air.stop(dead);
     graph.lfo.stop(dead);
@@ -509,8 +615,9 @@ function ambientBell(kind, t) {
   return [osc];
 }
 
-/** Samples per second in a scheduled curve. Plenty for a pad that glides. */
-const CURVE_RATE = 50;
+/** Samples per second in a scheduled curve. Web Audio interpolates linearly
+ *  between samples, so 20 Hz is smooth for a multi-second cosine glide. */
+const CURVE_RATE = 20;
 
 /** Hz above the base cutoff, `t` seconds after a boundary: the "wush". */
 function swellBump(t) {
@@ -568,6 +675,8 @@ function settle(param, value, at, timeConstant) {
  */
 export function phase(kind, durationSec, elapsedSec, cue, sampledAtMs) {
   if (mode !== 'ambient') return;
+  cancelIdleSuspend();
+  if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
   if (!pad) startPad();
   if (!pad || !ctx) return;
 
@@ -587,7 +696,11 @@ export function phase(kind, durationSec, elapsedSec, cue, sampledAtMs) {
 
   if (moving) {
     const count = Math.max(2, Math.ceil(remaining * CURVE_RATE));
-    const amount = sampleEnvelope(kind, p0, count);
+    if (!scratchEnvelope || scratchEnvelope.length < count) {
+      scratchEnvelope = new Float32Array(count);
+    }
+    fillEnvelope(scratchEnvelope, kind, p0, count);
+    const amount = scratchEnvelope;
     const map = (fn) => {
       const out = new Float32Array(count);
       for (let i = 0; i < count; i += 1) out[i] = fn(amount[i], (i / (count - 1)) * remaining);
@@ -647,6 +760,7 @@ function cancelCue() {
 export function scheduleCue(kind, boundaryMs) {
   cancelCue();
   if (mode === 'off' || (mode === 'voice' && kind !== null)) return;
+  cancelIdleSuspend();
   const c = context();
   if (!c || c.state !== 'running') return;
   const stamp = c.getOutputTimestamp?.();
@@ -669,11 +783,15 @@ export function phaseCue(kind) {
     return;
   }
   cancelCue();
-  if (mode !== 'off' && ctx) cueAt(kind, ctx.currentTime);
+  if (mode === 'off') return;
+  cancelIdleSuspend();
+  if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+  if (ctx) cueAt(kind, ctx.currentTime);
 }
 
 export function completeCue() {
   if (mode === 'off') return;
+  cancelIdleSuspend();
   // Duck the pad and let it decay underneath the bell rather than cutting both
   // off at the same instant.
   if (mode === 'ambient' && pad && ctx) {
@@ -688,20 +806,25 @@ export function completeCue() {
     }, 400);
   }
   phaseCue(null);
+  if (mode !== 'ambient') scheduleIdleSuspend(1400);
 }
 
 export function stop() {
   cancelCue();
   stopPad();
+  if (!pad && retiring.length === 0) scheduleIdleSuspend(250);
 }
 
 /** Free the hardware when the app is backgrounded; resume on return. */
 export function suspend() {
+  cancelIdleSuspend();
   cancelCue();
   clearRetiring(true);
   if (ctx && ctx.state === 'running') ctx.suspend().catch(() => {});
 }
 
 export function resume() {
+  if (mode === 'off') return;
+  cancelIdleSuspend();
   if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
 }

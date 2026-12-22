@@ -187,7 +187,12 @@ body {
   background: #000;
   opacity: calc(1 - var(--lum));
   pointer-events: none;
-  transition: opacity 900ms var(--ease);
+  visibility: visible;
+  transition: opacity 900ms var(--ease), visibility 0s linear 0s;
+}
+.app.is-bright .app__dim {
+  visibility: hidden;
+  transition: opacity 900ms var(--ease), visibility 0s linear 900ms;
 }
 
 .view {
@@ -873,11 +878,19 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .hud__time {
+  flex: 1;
+  min-width: 0;
+  height: 1.45em;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 0.85rem;
   letter-spacing: 0.1em;
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
-  contain: layout style;
+  contain: strict;
+  transform: translateZ(0);
 }
 
 .session__stage {
@@ -925,21 +938,19 @@ input[type="range"]::-moz-range-thumb {
   display: grid;
   place-items: center;
   contain: layout style;
+  isolation: isolate;
   /* The colour of the guide. Fixed when phaseColours is off; switched cleanly
      at phase boundaries via data-phase when phaseColours is on. */
   --c: var(--ph-inhale);
 }
 
-/* Phase colours switch cleanly on --c (one paint for the gradients rather than
-   re-rasterising them every frame via a registered @property transition), while
-   lightweight text and track border colours still ease smoothly. */
+/* Phase colours switch cleanly once at each phase boundary on --c so no
+   non-composited border-color/color transitions repaint the track and labels
+   every frame for 350ms on the main thread. */
 .ring--phased[data-phase="in"] { --c: var(--ph-in); }
 .ring--phased[data-phase="hold"] { --c: var(--ph-hold); }
 .ring--phased[data-phase="out"] { --c: var(--ph-out); }
 .ring--phased[data-phase="wait"] { --c: var(--ph-wait); }
-.ring--phased .ring__phase,
-.ring--phased .ring__count { transition: color 350ms var(--ease); }
-.ring--phased.ring--square .ring__track { transition: border-color 350ms var(--ease); }
 /* The countdown follows too, lifted toward white so it stays the easiest
    thing on screen to read. */
 .ring--phased .ring__count { color: color-mix(in oklab, var(--c) 65%, white); }
@@ -1005,16 +1016,18 @@ input[type="range"]::-moz-range-thumb {
 }
 
 /* The halo around it. No edge, and it fades far deeper than the orb does —
-   0.35 is FADE[0] in ui/ring.js. */
+   0.35 is FADE[0] in ui/ring.js. Sized tightly to its visible radius (114% with
+   closest-side == 62% farthest-corner of 130%) so there is no wasted transparent
+   margin and scale stays <= 1 (avoiding Blink/WebKit >1x upscale re-raster). */
 .ring__glow {
   position: absolute;
-  width: 130%;
+  width: 114%;
   aspect-ratio: 1;
   border-radius: 50%;
   background: radial-gradient(
-    circle at 50% 50%,
+    circle closest-side at 50% 50%,
     color-mix(in oklab, var(--c) 13%, transparent) 0%,
-    transparent 62%
+    transparent 100%
   );
   opacity: 0.35;
   transform: scale(0.7);
@@ -1022,35 +1035,44 @@ input[type="range"]::-moz-range-thumb {
   pointer-events: none;
 }
 
-/* Isolated on its own layer so 1-second countdown text updates never trigger
-   parent layout or overlap re-compositing over the animated orb and glow. */
+/* Isolated on its own layer with fixed-box strict containment on its text
+   children so 1-second countdown and phase-label updates never walk layout
+   out to the document or repaint the viewport. */
 .ring__label {
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 2px;
-  contain: layout style;
+  width: min(72%, 14rem);
+  contain: layout style paint;
   transform: translateZ(0);
 }
 
 .ring__phase {
+  width: 100%;
+  height: 1.45em;
+  line-height: 1.45;
+  text-align: center;
+  white-space: nowrap;
   font-size: clamp(1.1rem, 4.6vw, 1.35rem);
   letter-spacing: 0.2em;
   text-transform: lowercase;
   color: var(--c);
+  contain: strict;
 }
 
 .ring__count {
+  width: 100%;
+  height: 1.1em;
   font-size: clamp(2.4rem, 11vw, 3.2rem);
   font-weight: 200;
   line-height: 1.1;
   color: var(--countdown);
   font-variant-numeric: tabular-nums;
-  min-width: 3ch;
-  min-height: 1.1em;
   text-align: center;
-  contain: layout style;
+  contain: strict;
 }
 
 /* The square guide (settings.guide = 'square', four-phase patterns only). The
@@ -1135,6 +1157,8 @@ input[type="range"]::-moz-range-thumb {
   display: flex;
   gap: 20px;
   justify-content: center;
+  contain: layout style;
+  transform: translateZ(0);
   transition: opacity 1200ms var(--ease);
 }
 
@@ -1473,7 +1497,8 @@ input[type="range"]::-moz-range-thumb {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
-  .app__dim { transition: none; }
+  .app__dim,
+  .app.is-bright .app__dim { transition: none; }
 }
 
 /* The rules above cannot reach the breath: a Web Animations API animation

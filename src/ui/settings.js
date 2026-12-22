@@ -107,8 +107,8 @@ export function settings(app) {
             s.sound,
             (value) => {
               s.sound = value;
-              audio.unlock();
               audio.setMode(value);
+              if (value !== 'off') audio.unlock();
               if (value === 'voice') voice.prime();
               app.save();
             },

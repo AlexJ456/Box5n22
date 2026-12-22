@@ -1,4 +1,4 @@
-import { el, icon, mmss } from '../dom.js';
+import { el, icon, mmss, setText } from '../dom.js';
 import { getExercise, ladderRungs, endKind, num } from '../exercises.js';
 import { createRing } from './ring.js';
 import * as audio from '../audio.js';
@@ -83,10 +83,26 @@ export function session(app, props) {
 
   let sleepTimer = 0;
   let asleep = false;
+  let lastHud = '';
+  let pendingHud = '';
+  let activeDot = -1;
+  let pendingDot = -1;
+
+  function syncDot(index) {
+    if (index < 0 || index === activeDot) return;
+    if (activeDot >= 0 && dots[activeDot]) dots[activeDot].classList.remove('is-active');
+    if (dots[index]) dots[index].classList.add('is-active');
+    activeDot = index;
+  }
 
   function wake() {
     if (asleep) {
       asleep = false;
+      if (pendingHud && pendingHud !== lastHud) {
+        lastHud = pendingHud;
+        setText(hudTime, pendingHud);
+      }
+      syncDot(pendingDot);
       root.classList.remove('is-dimmed');
       app.setBrightness(settings.brightness);
     }
@@ -138,8 +154,6 @@ export function session(app, props) {
   }));
   off.push(engine.on('end', onEnd));
 
-  let lastHud = '';
-
   // The breath itself is not here: it is a set of compositor animations per
   // phase, handed to the ring at the boundary — scale, glow, arc and colour
   // alike — and the ambient pad is a set of curves on the audio clock, handed
@@ -154,9 +168,10 @@ export function session(app, props) {
         ? `${mmss(f.seconds)} / ${mmss(endsAt)}`
         : mmss(f.seconds);
     const label = laddered ? `${base} · ${num(f.phase.duration)}s` : base;
-    if (label !== lastHud) {
+    pendingHud = label;
+    if (!asleep && label !== lastHud) {
       lastHud = label;
-      hudTime.textContent = label;
+      setText(hudTime, label);
     }
   }
 
@@ -167,7 +182,8 @@ export function session(app, props) {
       opening: ordinal === 0,
       resync: resynced || skipped > 0
     });
-    dots.forEach((dot, i) => dot.classList.toggle('is-active', i === index));
+    pendingDot = index;
+    if (!asleep) syncDot(index);
   }
 
   let completedNaturally = false;
@@ -231,7 +247,7 @@ export function session(app, props) {
   }
 
   function resumeSession() {
-    audio.unlock();
+    if (settings.sound !== 'off') audio.unlock();
     engine.resume(); // re-seeks the ring itself, via a resynced phase event
     primaryBtn.replaceChildren(icon('pause'), el('span', {}, 'Pause'));
     wakelock.request(onWakeLockDenied);
@@ -340,7 +356,7 @@ export function session(app, props) {
   let tapScreen = null;
 
   function unlockSound() {
-    audio.unlock();
+    if (settings.sound !== 'off') audio.unlock();
     if (settings.sound === 'ambient') audio.warmAmbient();
     if (settings.sound === 'voice') voice.prime();
   }

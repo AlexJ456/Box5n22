@@ -78,6 +78,17 @@ export function clear(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
+/** Update text in place on an existing Text node to avoid DOM node churn on 1s ticks. */
+export function setText(node, text) {
+  const value = String(text);
+  const first = node.firstChild;
+  if (first && first.nodeType === 3 && !first.nextSibling) {
+    if (first.nodeValue !== value) first.nodeValue = value;
+  } else {
+    node.textContent = value;
+  }
+}
+
 /** "7:04" — the session clock format. */
 export function mmss(totalSeconds) {
   const s = Math.max(0, Math.floor(totalSeconds));

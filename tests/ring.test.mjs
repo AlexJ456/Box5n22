@@ -243,30 +243,40 @@ test('square guide syncs inner box, glow, and tracer dot with linear easing on i
   });
 });
 
-test('square guide holds inner box static on hold/wait while tracer dot runs linear', () => {
+test('square guide holds inner box static on hold/wait without dead WAAPI animations while tracer dot runs linear', () => {
   withMockDom(({ animations }) => {
     const ring = createRing({ showCountdown: false, square: true });
+    const orbNode = ring.el.children.find((n) => n.className === 'ring__orb');
+    const glowNode = ring.el.children.find((n) => n.className === 'ring__glow');
 
     ring.setPhase('hold', 4000, 0, false, 1);
-    const [orbHold] = activeOf(animations, 'ring__orb');
-    const [glowHold] = activeOf(animations, 'ring__glow');
     const [dotHold] = activeOf(animations, 'ring__tracer-pos');
 
-    assert.equal(orbHold.options.duration, 1);
-    assert.equal(orbHold.keyframes[0].transform, 'scale(1)');
-    assert.equal(glowHold.options.duration, 1);
+    assert.equal(activeOf(animations, 'ring__orb').length, 0);
+    assert.equal(activeOf(animations, 'ring__glow').length, 0);
+    assert.equal(orbNode.style.transform, 'scale(1)');
+    assert.equal(orbNode.style.opacity, '1');
+    assert.equal(glowNode.style.transform, 'scale(1)');
+    assert.equal(glowNode.style.opacity, '1');
     assert.equal(dotHold.options.easing, 'linear');
     assert.equal(dotHold.options.duration, 4000);
     assert.deepEqual(dotHold.keyframes.transform, ['translate(0%, 0%)', 'translate(100%, 0%)']);
 
     ring.setPhase('wait', 4000, 0, false, 3);
-    const [orbWait] = activeOf(animations, 'ring__orb');
     const [dotWait] = activeOf(animations, 'ring__tracer-pos');
 
-    assert.equal(orbWait.options.duration, 1);
-    assert.equal(orbWait.keyframes[0].transform, 'scale(0.46)');
+    assert.equal(activeOf(animations, 'ring__orb').length, 0);
+    assert.equal(orbNode.style.transform, 'scale(0.46)');
+    assert.equal(orbNode.style.opacity, '0.62');
+    assert.equal(glowNode.style.transform, 'scale(0.7)');
+    assert.equal(glowNode.style.opacity, '0.35');
     assert.equal(dotWait.options.easing, 'linear');
     assert.deepEqual(dotWait.keyframes.transform, ['translate(100%, 100%)', 'translate(0%, 100%)']);
+
+    // Resuming a moving phase clears inline hold styles.
+    ring.setPhase('in', 4000, 0, false, 0);
+    assert.equal(orbNode.style.transform, '');
+    assert.equal(orbNode.style.opacity, '');
 
     ring.destroy();
   });
@@ -307,7 +317,7 @@ test('square guide mid-phase seek and reduced motion keep animations aligned', (
   });
 });
 
-test('orb guide preserves ease-in-out-sine on orb and glow while arcs remain linear', () => {
+test('orb guide preserves ease-in-out-sine on orb and glow and splits arc halves to avoid idle animation', () => {
   withMockDom(({ animations }) => {
     const ring = createRing({ showCountdown: true, square: false });
 
@@ -318,18 +328,26 @@ test('orb guide preserves ease-in-out-sine on orb and glow while arcs remain lin
 
     assert.equal(orb.options.easing, 'cubic-bezier(0.37, 0, 0.63, 1)');
     assert.equal(glow.options.easing, 'cubic-bezier(0.37, 0, 0.63, 1)');
+    assert.deepEqual(glow.keyframes.transform, ['scale(0.7)', 'scale(1)']);
     assert.equal(arcs.length, 2);
-    for (const arc of arcs) {
-      assert.equal(arc.options.easing, 'linear');
-      assert.equal(arc.options.duration, 5000);
-    }
+    assert.equal(arcs[0].options.duration, 2500);
+    assert.equal(arcs[0].options.delay, 0);
+    assert.equal(arcs[0].options.easing, 'linear');
+    assert.equal(arcs[1].options.duration, 2500);
+    assert.equal(arcs[1].options.delay, 2500);
+    assert.equal(arcs[1].options.easing, 'linear');
 
-    ring.setPhase('out', 5000, 250, false, 1);
+    // Seeking past the midpoint pins the right half statically and only animates the left half.
+    ring.setPhase('out', 5000, 3000, false, 1);
     const [orbOut] = activeOf(animations, 'ring__orb');
     const [glowOut] = activeOf(animations, 'ring__glow');
+    const arcsSecondHalf = activeOf(animations, 'ring__arc-fill');
     assert.equal(orbOut.options.easing, 'cubic-bezier(0.37, 0, 0.63, 1)');
     assert.equal(glowOut.options.easing, 'cubic-bezier(0.37, 0, 0.63, 1)');
-    assert.equal(orbOut.options.delay, -250);
+    assert.equal(orbOut.options.delay, -3000);
+    assert.equal(arcsSecondHalf.length, 1);
+    assert.equal(arcsSecondHalf[0].options.duration, 2500);
+    assert.equal(arcsSecondHalf[0].options.delay, -500);
 
     ring.destroy();
   });

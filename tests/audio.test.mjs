@@ -93,11 +93,14 @@ function createStrictAudioContext() {
 
   let disconnectedCount = 0;
   let stoppedCount = 0;
+  let delayCount = 0;
+  let convolverCount = 0;
   const tones = [];
   let instance = null;
 
   class MockAudioContext {
-    constructor() {
+    constructor(options) {
+      this.options = options;
       this.sampleRate = 8000;
       this.currentTime = 0;
       this.state = 'running';
@@ -117,6 +120,14 @@ function createStrictAudioContext() {
         disconnect() { disconnectedCount += 1; }
       };
     }
+    createDelay() {
+      delayCount += 1;
+      return {
+        delayTime: new StrictAudioParam(),
+        connect() {},
+        disconnect() { disconnectedCount += 1; }
+      };
+    }
     createBiquadFilter() {
       return {
         type: 'lowpass',
@@ -127,9 +138,14 @@ function createStrictAudioContext() {
       };
     }
     createStereoPanner() {
-      return { pan: new StrictAudioParam(), connect() {}, disconnect() {} };
+      return {
+        pan: new StrictAudioParam(),
+        connect() {},
+        disconnect() { disconnectedCount += 1; }
+      };
     }
     createConvolver() {
+      convolverCount += 1;
       return { buffer: null, connect() {}, disconnect() { disconnectedCount += 1; } };
     }
     createOscillator() {
@@ -165,9 +181,41 @@ function createStrictAudioContext() {
     tones,
     get ctx() { return instance; },
     get disconnectedCount() { return disconnectedCount; },
-    get stoppedCount() { return stoppedCount; }
+    get stoppedCount() { return stoppedCount; },
+    get delayCount() { return delayCount; },
+    get convolverCount() { return convolverCount; }
   };
 }
+
+test('unlock skips AudioContext creation when muted and uses playback latencyHint with idle suspend', async () => {
+  const prevWindow = globalThis.window;
+  const mock = createStrictAudioContext();
+  globalThis.window = { AudioContext: mock.MockAudioContext };
+  try {
+    const audio = await import('../src/audio.js?lazy-context');
+    audio.setMode('off');
+    audio.unlock();
+    assert.equal(mock.ctx, null, 'AudioContext is not created while sound is off');
+
+    audio.setMode('chime');
+    audio.unlock();
+    assert.ok(mock.ctx, 'AudioContext created once sound mode is enabled');
+    assert.deepEqual(mock.ctx.options, { latencyHint: 'playback' });
+    assert.equal(mock.ctx.state, 'running');
+
+    audio.setMode('off');
+    assert.equal(mock.ctx.state, 'suspended', 'AudioContext suspends immediately when muted');
+
+    audio.setMode('chime');
+    audio.unlock();
+    assert.equal(mock.ctx.state, 'running');
+    audio.stop();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(mock.ctx.state, 'suspended', 'AudioContext suspends after idle pause/stop');
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
 
 test('bells use the playback deadline and are cancelled or replaced on pause and resume', async t => {
   const prevWindow = globalThis.window;
@@ -214,7 +262,7 @@ test('bells use the playback deadline and are cancelled or replaced on pause and
   }
 });
 
-test('ambient phase transitions do not throw NotSupportedError when ctx.currentTime lags behind a curve', async () => {
+test('ambient phase transitions use lightweight delay-line room and handle clock skew safely', async () => {
   const prevWindow = globalThis.window;
   const mock = createStrictAudioContext();
   globalThis.window = { AudioContext: mock.MockAudioContext };
@@ -225,6 +273,8 @@ test('ambient phase transitions do not throw NotSupportedError when ctx.currentT
 
     // Start an inhale curve [0.051, 3.99] on ctx.currentTime = 0.
     phase('in', 4, 0, false);
+    assert.equal(mock.delayCount, 4, 'ambient room uses 4 lightweight delay lines');
+    assert.equal(mock.convolverCount, 0, 'heavy FFT ConvolverNode is no longer constructed');
 
     // Simulate clock skew: engine enters Hold when ctx.currentTime is only 3.8s
     // (still inside the active inhale curve!).
