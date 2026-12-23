@@ -95,9 +95,14 @@ export function session(app, props) {
     activeDot = index;
   }
 
+  function syncCoarse() {
+    app.engine.setCoarse?.(!settings.countdown && (asleep || isRounds));
+  }
+
   function wake() {
     if (asleep) {
       asleep = false;
+      syncCoarse();
       if (pendingHud && pendingHud !== lastHud) {
         lastHud = pendingHud;
         setText(hudTime, pendingHud);
@@ -113,6 +118,7 @@ export function session(app, props) {
   function sleep() {
     if (asleep || !settings.sleepMode) return;
     asleep = true;
+    syncCoarse();
     root.classList.add('is-dimmed');
     app.setBrightness(Math.min(settings.brightness, settings.dimFloor));
   }
@@ -269,11 +275,15 @@ export function session(app, props) {
 
   function onVisibility() {
     if (document.visibilityState === 'hidden') {
-      // A lead-in left running would start the session in the background.
-      // Drop it, and count it in again from the top on the way back.
-      if (leadTimer) {
+      // A lead-in or first-frame start left pending would start the session in
+      // the background. Drop it, and start cleanly on the way back.
+      if (leadTimer || startRaf) {
         clearTimeout(leadTimer);
         leadTimer = 0;
+        if (startRaf) {
+          cancelAnimationFrame(startRaf);
+          startRaf = 0;
+        }
         leadAway = true;
         return;
       }
@@ -322,28 +332,45 @@ export function session(app, props) {
    * let go. Shown on the ring itself; nothing is recorded until it is over.
    */
   let leadTimer = 0;
+  let startRaf = 0;
   let leadAway = false;
+
+  function startSession() {
+    syncCoarse();
+    engine.start(config);
+  }
 
   function begin() {
     if (!settings.leadIn) {
-      engine.start(config);
+      if (typeof requestAnimationFrame === 'function') {
+        // Start on the first rendered frame so mount layout/paint and async
+        // AudioContext resume do not steal time from Phase 0.
+        startRaf = requestAnimationFrame(() => {
+          startRaf = 0;
+          startSession();
+        });
+      } else {
+        startSession();
+      }
       return;
     }
     primaryBtn.disabled = true;
     ring.setPhaseName('Get ready');
     ring.showCountdown(true);
+    const startedAt = performance.now();
     let n = LEAD_IN;
     const step = () => {
       if (n === 0) {
         leadTimer = 0;
         primaryBtn.disabled = false;
         ring.showCountdown(settings.countdown);
-        engine.start(config);
+        startSession();
         return;
       }
       ring.setCountdown(String(n));
+      const nextAt = startedAt + (LEAD_IN - n + 1) * 1000;
       n -= 1;
-      leadTimer = setTimeout(step, 1000);
+      leadTimer = setTimeout(step, Math.max(0, Math.ceil(nextAt - performance.now() - 1e-6)));
     };
     step();
   }
@@ -397,6 +424,7 @@ export function session(app, props) {
       ring.destroy();
       clearTimeout(sleepTimer);
       clearTimeout(leadTimer);
+      if (startRaf) cancelAnimationFrame(startRaf);
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('visibilitychange', onVisibility);
       if (!completedNaturally) audio.stop();

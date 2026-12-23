@@ -168,6 +168,7 @@ export function createEngine(deps = {}) {
   const handlers = new Map();
   let timer = 0;
   let s = null;
+  let coarse = false;
 
   function on(event, fn) {
     if (!handlers.has(event)) handlers.set(event, new Set());
@@ -336,17 +337,21 @@ export function createEngine(deps = {}) {
   function schedule(at) {
     const { elapsed, remaining } = at;
 
-    // Time until the countdown number next changes: the next integer strictly
-    // below `remaining`. Written this way so a `remaining` that is already a
-    // whole number waits a full second rather than firing twice.
-    const toDigit = remaining - Math.max(0, Math.ceil(remaining - EPS) - 1);
-
-    const next = Math.min(
+    let next = Math.min(
       s.endTime,
-      elapsed + remaining,            // phase boundary
-      elapsed + toDigit,              // countdown digit
-      Math.floor(elapsed + EPS) + 1   // HUD second
+      elapsed + remaining            // phase boundary
     );
+    if (!coarse) {
+      // Time until the countdown number next changes: the next integer strictly
+      // below `remaining`. Written this way so a `remaining` that is already a
+      // whole number waits a full second rather than firing twice.
+      const toDigit = remaining - Math.max(0, Math.ceil(remaining - EPS) - 1);
+      next = Math.min(
+        next,
+        elapsed + toDigit,              // countdown digit
+        Math.floor(elapsed + EPS) + 1   // HUD second
+      );
+    }
 
     // Round fractional milliseconds up so real browser timers do not truncate
     // down and wake a fraction of a millisecond early in a double-fire spin.
@@ -518,6 +523,21 @@ export function createEngine(deps = {}) {
   }
 
   /**
+   * When neither the countdown nor a 1-second HUD clock is visible (e.g. Sleep
+   * Mode or rounds mode with countdown off), wake only at phase boundaries and
+   * session end instead of every second.
+   */
+  function setCoarse(value) {
+    const next = Boolean(value);
+    if (next === coarse) return;
+    coarse = next;
+    if (s && s.running) {
+      stopLoop();
+      tick();
+    }
+  }
+
+  /**
    * Coming back to the foreground is the only moment the clock can have been
    * suspended, and — on iOS especially — the only moment a stalled session finds
    * out how much it missed. Reconcile, then catch up in one step. (Exposed so
@@ -541,10 +561,11 @@ export function createEngine(deps = {}) {
     pause,
     resume,
     foreground,
+    setCoarse,
     /** User-initiated stop. Records the session as not completed. */
     end: () => finish(false),
     /** Tear down without emitting `end` — used when navigating away. */
-    dispose: () => { stopLoop(); s = null; },
+    dispose: () => { stopLoop(); s = null; coarse = false; },
     get active() { return s !== null; },
     get paused() { return s !== null && !s.running; }
   };

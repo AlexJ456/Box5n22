@@ -32,6 +32,12 @@ let duckTimer = 0;
 let warmTimer = 0;
 let idleTimer = 0;
 let scheduledCue = null;
+let pendingCue = null;
+let cueResyncTimer = 0;
+let cueToken = 0;
+let pendingPhase = null;
+let phaseToken = 0;
+let needsPrimingResync = false;
 let scratchEnvelope = null;
 
 /* -------------------------------------------------------------------------
@@ -124,20 +130,31 @@ function cancelIdleSuspend() {
   }
 }
 
+function hasActiveAudio() {
+  return Boolean(pad || retiring.length > 0 || scheduledCue || pendingCue || pendingPhase);
+}
+
+function cancelPendingPhase() {
+  phaseToken += 1;
+  pendingPhase = null;
+}
+
+function suspendContext() {
+  if (!ctx || ctx.state !== 'running') return;
+  needsPrimingResync = true;
+  ctx.suspend().catch(() => {});
+}
+
 function scheduleIdleSuspend(delayMs) {
   cancelIdleSuspend();
   if (!ctx) return;
   if (delayMs <= 0) {
-    if (ctx.state === 'running' && !pad && retiring.length === 0 && !scheduledCue) {
-      ctx.suspend().catch(() => {});
-    }
+    if (!hasActiveAudio()) suspendContext();
     return;
   }
   idleTimer = setTimeout(() => {
     idleTimer = 0;
-    if (!pad && retiring.length === 0 && !scheduledCue && ctx && ctx.state === 'running') {
-      ctx.suspend().catch(() => {});
-    }
+    if (!hasActiveAudio()) suspendContext();
   }, delayMs);
   if (idleTimer && typeof idleTimer.unref === 'function') idleTimer.unref();
 }
@@ -158,6 +175,7 @@ function context() {
         return null;
       }
     }
+    needsPrimingResync = true;
   }
   return ctx;
 }
@@ -189,10 +207,10 @@ export function unlock() {
       p.then(() => {
         // Voice mode only needs Web Audio for the final completion bell;
         // once iOS unlock completes, let the audio hardware thread sleep.
-        if (mode === 'voice' && !pad && !scheduledCue) scheduleIdleSuspend(50);
+        if (mode === 'voice' && !hasActiveAudio()) scheduleIdleSuspend(50);
       }).catch(() => {});
     }
-  } else if (mode === 'voice' && !pad && !scheduledCue) {
+  } else if (mode === 'voice' && !hasActiveAudio()) {
     scheduleIdleSuspend(50);
   }
 }
@@ -215,10 +233,13 @@ export function warmAmbient() {
 }
 
 export function setMode(next) {
-  if (next !== mode) cancelCue();
+  if (next !== mode) {
+    cancelCue();
+    cancelPendingPhase();
+  }
   mode = next;
   if (mode !== 'ambient') stopPad();
-  if (mode === 'off' && !pad && retiring.length === 0) scheduleIdleSuspend(0);
+  if (mode === 'off' && !hasActiveAudio()) scheduleIdleSuspend(0);
 }
 
 export function getMode() {
@@ -528,7 +549,7 @@ function stopPad() {
     graph.retireTimer = 0;
     retiring = retiring.filter((g) => g !== graph);
     disconnectGraph(graph);
-    if (!pad && retiring.length === 0 && !scheduledCue) scheduleIdleSuspend(50);
+    if (!hasActiveAudio()) scheduleIdleSuspend(50);
   }, (AMBIENT.fadeOut + 0.4) * 1000);
 
   silence(graph, t, AMBIENT.fadeOut / 3, dead);
@@ -665,26 +686,35 @@ function settle(param, value, at, timeConstant) {
 }
 
 /**
- * Schedule the rest of a phase on the audio clock.
- *
- * Called on every phase event, with how far into the phase the session clock
- * already is — so, like the ring, this is equally how a phase starts, how a
- * resumed session picks the pad back up, and how one back from the background
- * lands where it should. `cue` is true only for a boundary the session
- * actually crossed; it adds the swell.
+ * Map a `performance.now()` timestamp onto `c.currentTime` at the speakers,
+ * compensating for `baseLatency + outputLatency` via `getOutputTimestamp()`
+ * when available and fresh.
  */
-export function phase(kind, durationSec, elapsedSec, cue, sampledAtMs) {
+function contextTimeFor(c, targetPerfMs) {
+  const stamp = c.getOutputTimestamp?.();
+  // The last output timestamp can predate a suspension. Never add the
+  // paused interval back onto the time remaining until this boundary.
+  const deadline = c.currentTime + (targetPerfMs - performance.now()) / 1000;
+  const target = stamp?.performanceTime > 0
+    ? stamp.contextTime + (targetPerfMs - stamp.performanceTime) / 1000
+    : deadline;
+  return Math.min(target, deadline);
+}
+
+function applyPhase(kind, durationSec, elapsedSec, cue, sampledAtMs) {
   if (mode !== 'ambient') return;
-  cancelIdleSuspend();
-  if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
   if (!pad) startPad();
   if (!pad || !ctx) return;
 
   const at = ctx.currentTime;
-  // Pad creation can take time on the first breath or after a pause.
-  if (sampledAtMs != null) elapsedSec += Math.max(0, performance.now() - sampledAtMs) / 1000;
-  const remaining = Math.max(0, durationSec - elapsedSec);
-  const p0 = durationSec > 0 ? Math.min(1, Math.max(0, elapsedSec / durationSec)) : 1;
+  const nowMs = performance.now();
+  const baseMs = sampledAtMs != null ? sampledAtMs : nowMs;
+  const boundaryMs = baseMs + Math.max(0, durationSec - elapsedSec) * 1000;
+  // Align the curve end with the speaker-time boundary (matching scheduleCue)
+  // so `latencyHint: 'playback'` output latency does not push peaks past the bell.
+  const endCtx = contextTimeFor(ctx, boundaryMs);
+  const remaining = Math.max(0, endCtx - at);
+  const p0 = durationSec > 0 ? Math.min(1, Math.max(0, (durationSec - remaining) / durationSec)) : 1;
   const moving = (kind === 'in' || kind === 'out') && remaining > 0.05;
 
   const A = AMBIENT;
@@ -739,6 +769,39 @@ export function phase(kind, durationSec, elapsedSec, cue, sampledAtMs) {
   settle(pad.lfoDepth.gain, kind === 'hold' ? A.shimmerDepth : 0, at, 0.15);
 }
 
+/**
+ * Schedule the rest of a phase on the audio clock.
+ *
+ * Called on every phase event, with how far into the phase the session clock
+ * already is — so, like the ring, this is equally how a phase starts, how a
+ * resumed session picks the pad back up, and how one back from the background
+ * lands where it should. `cue` is true only for a boundary the session
+ * actually crossed; it adds the swell.
+ */
+export function phase(kind, durationSec, elapsedSec, cue, sampledAtMs) {
+  if (mode !== 'ambient') return;
+  cancelIdleSuspend();
+  cancelPendingPhase();
+  const c = context();
+  if (!c) return;
+  if (c.state === 'suspended') {
+    const token = phaseToken;
+    const baseMs = sampledAtMs != null ? sampledAtMs : performance.now();
+    pendingPhase = { kind, durationSec, elapsedSec, cue, baseMs, token };
+    const p = c.resume();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (!pendingPhase || pendingPhase.token !== token) return;
+        pendingPhase = null;
+        if (mode !== 'ambient' || !ctx || ctx.state !== 'running') return;
+        applyPhase(kind, durationSec, elapsedSec, cue, baseMs);
+      }).catch(() => {});
+    }
+    return;
+  }
+  applyPhase(kind, durationSec, elapsedSec, cue, sampledAtMs);
+}
+
 /* -------------------------------------------------------------------------
    Public cues
    ------------------------------------------------------------------------- */
@@ -749,10 +812,61 @@ function cueAt(kind, time) {
   if (mode === 'ambient') return ambientBell(kind, time);
 }
 
+function clearCueResync() {
+  if (cueResyncTimer) {
+    clearTimeout(cueResyncTimer);
+    cueResyncTimer = 0;
+  }
+}
+
 function cancelCue() {
+  cueToken += 1;
+  pendingCue = null;
+  clearCueResync();
   if (!scheduledCue) return;
-  for (const source of scheduledCue.sources) source.stop();
+  for (const source of scheduledCue.sources) {
+    try { source.stop(); } catch (e) { /* already stopped */ }
+  }
   scheduledCue = null;
+}
+
+function commitCue(c, kind, boundaryMs, token, allowResync) {
+  if (token !== cueToken || !c || c.state !== 'running') return;
+  if (mode === 'off' || (mode === 'voice' && kind !== null)) return;
+  const remainingMs = boundaryMs - performance.now();
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return;
+
+  const stamp = c.getOutputTimestamp?.();
+  const time = Math.max(c.currentTime, contextTimeFor(c, boundaryMs));
+  const sources = cueAt(kind, time);
+  if (!sources) return;
+  scheduledCue = { kind, sources, time, token };
+
+  // A freshly created or resumed `latencyHint: 'playback'` context can take
+  // ~50-150ms for its hardware output buffer and getOutputTimestamp() to settle.
+  // Re-check once after 250ms and only reschedule if the mapped time shifted
+  // by more than 4ms. Steady-state phases never schedule this timer.
+  const warming = needsPrimingResync || (stamp && stamp.performanceTime > 0 && stamp.contextTime < 0.2);
+  if (allowResync && warming && remainingMs > 450) {
+    cueResyncTimer = setTimeout(() => {
+      cueResyncTimer = 0;
+      needsPrimingResync = false;
+      if (token !== cueToken || !scheduledCue || scheduledCue.token !== token) return;
+      if (!ctx || ctx.state !== 'running') return;
+      if (boundaryMs - performance.now() <= 100) return;
+      const settled = Math.max(ctx.currentTime, contextTimeFor(ctx, boundaryMs));
+      if (Math.abs(settled - scheduledCue.time) <= 0.004) return;
+      for (const source of scheduledCue.sources) {
+        try { source.stop(); } catch (e) { /* already stopped */ }
+      }
+      scheduledCue = null;
+      const replacement = cueAt(kind, settled);
+      if (replacement) scheduledCue = { kind, sources: replacement, time: settled, token };
+    }, 250);
+    if (cueResyncTimer && typeof cueResyncTimer.unref === 'function') cueResyncTimer.unref();
+  } else if (!warming) {
+    needsPrimingResync = false;
+  }
 }
 
 // Schedule just the next boundary on the audio thread. Where supported,
@@ -760,25 +874,34 @@ function cancelCue() {
 export function scheduleCue(kind, boundaryMs) {
   cancelCue();
   if (mode === 'off' || (mode === 'voice' && kind !== null)) return;
+  if (!Number.isFinite(boundaryMs)) return;
   cancelIdleSuspend();
   const c = context();
-  if (!c || c.state !== 'running') return;
-  const stamp = c.getOutputTimestamp?.();
-  // The last output timestamp can predate a suspension. Never add the
-  // paused interval back onto the time remaining until this boundary.
-  const deadline = c.currentTime + (boundaryMs - performance.now()) / 1000;
-  const target = stamp?.performanceTime > 0
-    ? stamp.contextTime + (boundaryMs - stamp.performanceTime) / 1000
-    : deadline;
-  const time = Math.max(c.currentTime, Math.min(target, deadline));
-  const sources = cueAt(kind, time);
-  if (sources) scheduledCue = { kind, sources };
+  if (!c) return;
+  const token = cueToken;
+  if (c.state === 'running') {
+    commitCue(c, kind, boundaryMs, token, true);
+    return;
+  }
+  if (c.state === 'suspended') {
+    pendingCue = { kind, boundaryMs, token };
+    needsPrimingResync = true;
+    const p = c.resume();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (!pendingCue || pendingCue.token !== token) return;
+        pendingCue = null;
+        commitCue(c, kind, boundaryMs, token, true);
+      }).catch(() => {});
+    }
+  }
 }
 
 export function phaseCue(kind) {
   // Let a scheduled tone finish. If audio was still unlocking when the
   // phase started, play the cue directly at the boundary instead.
   if (scheduledCue && scheduledCue.kind === kind) {
+    clearCueResync();
     scheduledCue = null;
     return;
   }
@@ -792,6 +915,7 @@ export function phaseCue(kind) {
 export function completeCue() {
   if (mode === 'off') return;
   cancelIdleSuspend();
+  cancelPendingPhase();
   // Duck the pad and let it decay underneath the bell rather than cutting both
   // off at the same instant.
   if (mode === 'ambient' && pad && ctx) {
@@ -811,16 +935,18 @@ export function completeCue() {
 
 export function stop() {
   cancelCue();
+  cancelPendingPhase();
   stopPad();
-  if (!pad && retiring.length === 0) scheduleIdleSuspend(250);
+  if (!hasActiveAudio()) scheduleIdleSuspend(250);
 }
 
 /** Free the hardware when the app is backgrounded; resume on return. */
 export function suspend() {
   cancelIdleSuspend();
   cancelCue();
+  cancelPendingPhase();
   clearRetiring(true);
-  if (ctx && ctx.state === 'running') ctx.suspend().catch(() => {});
+  suspendContext();
 }
 
 export function resume() {
