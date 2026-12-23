@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createEngine, endTimeFor, phaseDurationAt } from '../src/engine.js';
+import { EXERCISES, EXERCISE_IDS, ladderRungs, endKind, sliderSteps } from '../src/exercises.js';
+import { DEFAULTS } from '../src/storage.js';
 import { virtualClock } from './helpers.mjs';
 
 const box = (t) => [
@@ -252,4 +254,109 @@ test('the final frame on session completion stays on the completed phase instead
   const last = frames[frames.length - 1];
   assert.equal(last.phase.kind, 'out');
   assert.equal(last.seconds, 60);
+});
+
+test('every exercise and preset keeps exact phase durations and countdown digit spans', () => {
+  const cases = [];
+  for (const id of EXERCISE_IDS) {
+    const ex = EXERCISES[id];
+    if (ex.slider) {
+      for (const value of sliderSteps(ex.slider)) {
+        cases.push({ label: `${id} (${value}s)`, id, settings: { ...structuredClone(DEFAULTS), [ex.slider.setting]: value } });
+      }
+    } else if (ex.custom) {
+      for (const pattern of [
+        { in: 1, hold: 1, out: 1, wait: 1 },
+        { in: 4, hold: 0, out: 6, wait: 0 },
+        { in: 2, hold: 3, out: 4, wait: 2 }
+      ]) {
+        cases.push({ label: `custom ${Object.values(pattern).join('-')}`, id, settings: { ...structuredClone(DEFAULTS), custom: pattern } });
+      }
+    } else {
+      cases.push({ label: id, id, settings: structuredClone(DEFAULTS) });
+    }
+  }
+  cases.push({
+    label: 'box ladder 3->5 step 0.5',
+    id: 'box',
+    settings: { ...structuredClone(DEFAULTS), phaseTime: 3, ladder: { on: true, to: 5, step: 0.5, minutes: 1 } }
+  });
+
+  for (const c of cases) {
+    const ex = EXERCISES[c.id];
+    const rungs = ladderRungs(c.id, c.settings);
+    const config = {
+      rungs,
+      mode: ex.mode,
+      limitSeconds: ex.mode === 'time' ? 120 : 0,
+      targetRounds: ex.mode === 'rounds' ? 4 : 0,
+      endKind: endKind(c.id)
+    };
+    const { clock, phases, frames } = harness(config);
+    clock.advance(180000);
+    assert.ok(phases.length >= 4, `${c.label}: ran multiple phases`);
+
+    for (let i = 0; i < phases.length - 1; i += 1) {
+      const cur = phases[i];
+      const next = phases[i + 1];
+      assert.equal(
+        next.at - cur.at,
+        cur.phase.duration * 1000,
+        `${c.label}: phase ${i} (${cur.phase.name}) duration`
+      );
+      if (!cur.isFinal) {
+        assert.equal(cur.boundaryMs, next.at, `${c.label}: boundaryMs matches next phase`);
+      }
+    }
+
+    const digitChanges = [];
+    for (const f of frames) {
+      const prev = digitChanges.at(-1);
+      if (!prev || prev.countdown !== f.countdown || prev.index !== f.index) {
+        digitChanges.push({ countdown: f.countdown, index: f.index, at: f.at });
+      }
+    }
+    for (let i = 0; i < digitChanges.length - 1; i += 1) {
+      const expected = digitChanges[i].countdown % 1 !== 0 ? 500 : 1000;
+      assert.equal(
+        digitChanges[i + 1].at - digitChanges[i].at,
+        expected,
+        `${c.label}: countdown digit ${digitChanges[i].countdown} span`
+      );
+    }
+  }
+});
+
+test('setCoarse wakes only on phase boundaries and end while preserving exact timing', () => {
+  const clock = virtualClock();
+  const engine = createEngine(clock);
+  const phases = [];
+  const frames = [];
+  engine.on('phase', (p) => phases.push({ ...p, at: clock.now() }));
+  engine.on('frame', (f) => frames.push({ ...f, at: clock.now() }));
+
+  engine.setCoarse(true);
+  engine.start({ phases: box(10), ...time(60, { endKind: 'wait' }) });
+  clock.advance(60000);
+
+  // 6 phases (10s each): initial tick + 5 phase boundaries + final completion = 7 frames total, not 61.
+  assert.equal(frames.length, 7);
+  assert.deepEqual(
+    phases.map((p) => p.at),
+    [0, 10000, 20000, 30000, 40000, 50000, 60000]
+  );
+
+  // Toggling coarse off mid-phase immediately resumes 1s HUD ticks without double-firing phase.
+  phases.length = 0;
+  frames.length = 0;
+  engine.setCoarse(true);
+  engine.start({ phases: box(10), ...time(0) });
+  clock.advance(3500);
+  assert.equal(frames.length, 1, 'no 1s wakeups while coarse');
+  engine.setCoarse(false);
+  assert.equal(frames.at(-1).seconds, 3, 'immediate HUD sync on wake');
+  assert.equal(phases.length, 1, 'no duplicate phase event on wake');
+  clock.advance(2000);
+  assert.deepEqual(frames.slice(-2).map((f) => f.seconds), [4, 5]);
+  engine.dispose();
 });

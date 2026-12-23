@@ -352,3 +352,25 @@ test('orb guide preserves ease-in-out-sine on orb and glow and splits arc halves
     ring.destroy();
   });
 });
+
+test('orb guide anchors orb, glow, and arc animations to sampledAtMs so phases are never cut short', () => {
+  withMockDom(({ animations }) => {
+    const ring = createRing({ showCountdown: true, square: false });
+
+    ring.setPhase('in', 4000, 12, false, 0, { sampledAtMs: 5012, opening: true });
+    const firstHalf = animations.filter((a) => !a.cancelled);
+    assert.equal(firstHalf.length, 4);
+    assert.ok(firstHalf.every((a) => a.startTime === 5012));
+
+    ring.setPhase('out', 4000, 2500, false, 2, { sampledAtMs: 11500 });
+    const secondHalf = animations.filter((a) => !a.cancelled);
+    assert.equal(secondHalf.length, 3, 'right arc rests statically past midpoint');
+    assert.ok(secondHalf.every((a) => a.startTime === 11500));
+
+    ring.setPhase('out', 4000, 2500, true, 2, { sampledAtMs: 11500 });
+    const paused = animations.filter((a) => !a.cancelled);
+    assert.ok(paused.every((a) => a.paused && a.currentTime === 0 && a.startTime === undefined));
+
+    ring.destroy();
+  });
+});

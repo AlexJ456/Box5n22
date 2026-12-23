@@ -32,8 +32,8 @@
  * custom-property transition), while smoothly transitioning the lightweight
  * labels and track border. With the option off it costs nothing at all.
  *
- * All square layers share the session clock's sample time so a slow first
- * paint cannot shift the cycle.
+ * All guide layers share the session clock's sample time so a slow first
+ * paint cannot shift the phase or cycle.
  */
 
 import { el, setText } from '../dom.js';
@@ -330,7 +330,7 @@ export function createRing({
           anim.pause();
           anim.currentTime = 0;
         }
-      } else if (square && sampledAtMs != null) {
+      } else if (sampledAtMs != null) {
         for (const anim of next) anim.startTime = sampledAtMs;
       }
 

@@ -316,3 +316,166 @@ test('ambient phase transitions use lightweight delay-line room and handle clock
     globalThis.window = prevWindow;
   }
 });
+
+test('scheduleCue survives async AudioContext.resume after idle suspend and wakes voice mode for completion bell', async (t) => {
+  const prevWindow = globalThis.window;
+  const mock = createStrictAudioContext();
+  let now = 5000;
+  t.mock.method(performance, 'now', () => now);
+  let resolveResume = null;
+  class SuspendedAudioContext extends mock.MockAudioContext {
+    constructor(opts) {
+      super(opts);
+      this.state = 'suspended';
+      this.currentTime = 2.09;
+    }
+    resume() {
+      return new Promise((res) => {
+        resolveResume = () => {
+          this.state = 'running';
+          res();
+        };
+      });
+    }
+    getOutputTimestamp() {
+      return { contextTime: 2.0, performanceTime: now };
+    }
+  }
+  globalThis.window = { AudioContext: SuspendedAudioContext };
+  try {
+    const audio = await import('../src/audio.js?async-resume-cue');
+    audio.setMode('chime');
+    audio.unlock();
+    // Phase boundary scheduled while resume() is still pending (e.g. Resume after pause or iOS Start).
+    audio.scheduleCue('hold', 9000);
+    assert.equal(mock.tones.length, 0, 'waits for context to become running');
+
+    now = 5020;
+    mock.ctx.currentTime = 2.11;
+    resolveResume();
+    await Promise.resolve();
+    assert.equal(mock.tones.length, 1, 'schedules cue once resume() completes instead of dropping it');
+    assert.ok(Math.abs(mock.tones[0].startedAt - 5.98) < 1e-6, 'maps boundary using output timestamp');
+
+    // Stopping while resume() is still pending cancels the deferred cue cleanly.
+    mock.ctx.state = 'suspended';
+    audio.scheduleCue('out', 13000);
+    audio.stop();
+    resolveResume();
+    await Promise.resolve();
+    assert.equal(mock.tones.length, 1, 'cancelled pending cue does not fire after resume');
+
+    // Voice mode wakes a suspended context when the final phase schedules the completion bell.
+    audio.setMode('voice');
+    mock.ctx.state = 'suspended';
+    audio.scheduleCue(null, 15000);
+    resolveResume();
+    await Promise.resolve();
+    assert.equal(mock.tones.length, 3, 'two completion bell oscillators scheduled on final phase');
+    audio.stop();
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test('scheduleCue resyncs once when a freshly started playback context shifts its output timestamp', async (t) => {
+  const prevWindow = globalThis.window;
+  const mock = createStrictAudioContext();
+  let now = 1000;
+  let stamp = { contextTime: 0.001, performanceTime: 1000 };
+  t.mock.method(performance, 'now', () => now);
+  class PrimingAudioContext extends mock.MockAudioContext {
+    constructor(opts) {
+      super(opts);
+      this.currentTime = 0.05;
+    }
+    getOutputTimestamp() {
+      return stamp;
+    }
+  }
+  globalThis.window = { AudioContext: PrimingAudioContext };
+  try {
+    const audio = await import('../src/audio.js?priming-resync');
+    audio.setMode('chime');
+    audio.unlock();
+    audio.scheduleCue('hold', 5000);
+    assert.equal(mock.tones.length, 1);
+    assert.ok(Math.abs(mock.tones[0].startedAt - 4.001) < 1e-6);
+
+    // Simulate playback output buffer settling 48ms deeper once audio renders.
+    now = 1250;
+    mock.ctx.currentTime = 0.30;
+    stamp = { contextTime: 0.203, performanceTime: 1250 };
+    await new Promise((resolve) => setTimeout(resolve, 290));
+
+    assert.equal(mock.tones.length, 2, 'resync replaced shifted oscillator once');
+    assert.equal(mock.tones[0].stoppedAt, 0.30, 'original shifted tone was cancelled');
+    assert.ok(Math.abs(mock.tones[1].startedAt - 3.953) < 1e-6, 'replacement tone uses settled output timestamp');
+
+    // Steady-state next phase does not trigger another resync.
+    now = 5000;
+    mock.ctx.currentTime = 4.05;
+    stamp = { contextTime: 3.953, performanceTime: 5000 };
+    audio.phaseCue('hold');
+    audio.scheduleCue('out', 9000);
+    await new Promise((resolve) => setTimeout(resolve, 290));
+    assert.equal(mock.tones.length, 3, 'no extra replacement in steady state');
+    audio.stop();
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test('ambient phase curves align with output latency and defer until async resume completes', async (t) => {
+  const prevWindow = globalThis.window;
+  const mock = createStrictAudioContext();
+  let now = 4000;
+  let resolveResume = null;
+  const scheduledCurves = [];
+  t.mock.method(performance, 'now', () => now);
+  class LatencyAudioContext extends mock.MockAudioContext {
+    constructor(opts) {
+      super(opts);
+      this.state = 'suspended';
+      this.currentTime = 4.095;
+    }
+    resume() {
+      return new Promise((res) => {
+        resolveResume = () => {
+          this.state = 'running';
+          res();
+        };
+      });
+    }
+    getOutputTimestamp() {
+      return { contextTime: 4.0, performanceTime: now };
+    }
+    createGain() {
+      const g = super.createGain();
+      const orig = g.gain.setValueCurveAtTime.bind(g.gain);
+      g.gain.setValueCurveAtTime = (values, start, duration) => {
+        scheduledCurves.push({ start, duration, end: start + duration });
+        return orig(values, start, duration);
+      };
+      return g;
+    }
+  }
+  globalThis.window = { AudioContext: LatencyAudioContext };
+  try {
+    const audio = await import('../src/audio.js?ambient-latency-sync');
+    audio.setMode('ambient');
+    audio.phase('in', 4, 0, false, 4000);
+    assert.equal(scheduledCurves.length, 0, 'waits until AudioContext resumes');
+
+    now = 4020;
+    mock.ctx.currentTime = 4.115;
+    resolveResume();
+    await Promise.resolve();
+    assert.ok(scheduledCurves.length > 0, 'schedules curve once running');
+    // Boundary at performance.now() = 8000 maps to ctxTime = 7.980; curve ends 10ms before (7.970).
+    assert.ok(Math.abs(scheduledCurves[0].end - 7.97) < 0.002, `expected curve end ~7.97, got ${scheduledCurves[0].end}`);
+    audio.stop();
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
